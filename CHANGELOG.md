@@ -263,6 +263,26 @@ The fixed build ran the full 12-hour soak (concurrency 8, 720 samples):
 criteria pass. The pre-fix build would have reached roughly 7.4 GB at this
 request count.
 
+A second 12-hour run changed two variables at once — concurrency 32 instead of
+8, and `STORE=sqlite` instead of the in-process store — pinned to a disjoint
+core set so both could run together:
+
+| | first | last |
+|---|---|---|
+| requests | — | **12,334,519** (17,108/min) |
+| RSS | 184.8 MB | **175.2 MB** (ratio 0.94) |
+| fds | 53 | **21** |
+| threads | 69 | **69** |
+| p99 | 498 ms | **504 ms** |
+| sqlite file | 4 KB + 37 KB WAL | **unchanged** |
+
+The sqlite file never grew. Per-turn contexts are not written to the store —
+persistence happens on suspension (`WAITING_USER`) and after non-read-only
+tools, so neither "12 hours fills the disk" nor "sqlite lets you replay every
+turn after a crash" is true, both by design. File descriptors settling from 53
+to 21 says the WAL connections are reused rather than created per turn; the 53
+seen in short runs was cold-start residue.
+
 Two notes on how this number was obtained. The verdicts were recomputed from
 the 720 per-minute samples in the log, because the running process had loaded
 the previous `soak_test.py` whose criteria block raises `NameError` at exit —
