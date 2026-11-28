@@ -247,6 +247,28 @@ now, and the suite is green on a machine with the Docker CLI installed and no
 daemon running — the configuration that made the gate red.
 
 
+### 12 hours, 14.8 million requests, flat
+
+The fixed build ran the full 12-hour soak (concurrency 8, 720 samples):
+
+| | first segment | last segment |
+|---|---|---|
+| RSS | 183.2 MB | **173.8 MB** (peak 183.4) |
+| whole-run slope | — | **-0.0199 MB/min** |
+| file descriptors | 22 | **14** |
+| threads | 77 | **77** |
+| p99 | 48.8 ms | **50.4 ms** |
+
+14,816,371 requests, stage means 183.4 → 173.8 MB (ratio 0.95), all four
+criteria pass. The pre-fix build would have reached roughly 7.4 GB at this
+request count.
+
+Two notes on how this number was obtained. The verdicts were recomputed from
+the 720 per-minute samples in the log, because the running process had loaded
+the previous `soak_test.py` whose criteria block raises `NameError` at exit —
+the very bug fixed in this commit's parent. And the criteria themselves are now
+covered by six cases, so "the soak says it passed" means something.
+
 ### Three silent degradations, reported downstream
 
 **`STORE_PATH` and `STORE_ROOT` are not interchangeable.** `sqlite` reads

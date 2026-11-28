@@ -315,6 +315,7 @@ footer a{color:var(--fg2)}
             <tr><td>值班手册</td><td><span class="tag ok">9 类告警处置</span></td></tr>
             <tr><td>故障演练</td><td><span class="tag ok">6 项姿态验证</span></td></tr>
             <tr><td>长稳压测</td><td><span class="tag ok">150min / 103.6 万请求 / p99 101.8ms</span></td></tr>
+            <tr><td>12 小时长稳</td><td><span class="tag ok">1481 万请求 / RSS 183→174MB / p99 50ms</span></td></tr>
             <tr><td>真实 LLM 延迟</td><td><span class="tag ok">三组上游：云端 2.7s / T4 4.3s / 4090 27B 4.7s</span></td></tr>
             <tr><td>推理模型思维链</td><td><span class="tag ok">默认剥离，9 个用例覆盖</span></td></tr>
             <tr><td>工具调用兼容</td><td><span class="tag ok">qwen3_xml / hermes / OpenAI 三种缓存字段</span></td></tr>
@@ -333,7 +334,7 @@ footer a{color:var(--fg2)}
         <table style="margin-top:12px">
           <tbody>
             <tr><td>请求级 cache 字段</td><td><span class="tag part">四组上游 usage 都不报（累计值已兜底）</span></td></tr>
-            <tr><td>长稳 &gt; 12 小时</td><td><span class="tag part">12 小时在跑；更久的没跑</span></td></tr>
+            <tr><td>长稳 24 小时</td><td><span class="tag part">12 小时已跑满；24 小时量级没跑</span></td></tr>
           </tbody>
         </table>
         <p style="margin-top:16px">
