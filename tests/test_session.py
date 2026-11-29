@@ -769,3 +769,43 @@ class TestEndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":              # pragma: no cover
     unittest.main(verbosity=2)
+
+
+class TestSessionSelfDescription(unittest.TestCase):
+    """`session_id` 被忽略时必须让调用方看见，而不是静默吞掉。
+
+    上游以为"会话已承接"，直到发现模型没有历史 —— 这种静默最难查：
+    请求 200、回合 DONE、日志干净，只有"第二轮没有上下文"这一个症状。
+    所以 `/v1/info.features.session_continuity` 负责**事前**探测，
+    `vertex.session_ignored` 负责**事后**告知，两者取同一个装配期判断。
+    """
+
+    def _client(self, *, session: bool):
+        import os
+        from unittest import mock
+        from fastapi.testclient import TestClient
+
+        import serve
+
+        env = {"AGENT_RUNTIME_ALLOW_ANONYMOUS": "1"}
+        env["AGENT_RUNTIME_SESSION"] = "1" if session else "0"
+        with mock.patch.dict(os.environ, env, clear=False):
+            return TestClient(serve.create_app())
+
+    def test_disabled_self_describes_and_marks_ignored(self) -> None:
+        client = self._client(session=False)
+        self.assertFalse(client.get("/v1/info").json()["features"]["session_continuity"])
+        body = client.post("/v1/turns", json={
+            "goal": "x", "session_id": "s1",
+            "principal": principal_dict()}).json()
+        self.assertTrue(body["vertex"].get("session_ignored"),
+                        "带了 session_id 却没标记被忽略")
+
+    def test_enabled_has_no_ignored_marker(self) -> None:
+        client = self._client(session=True)
+        self.assertTrue(client.get("/v1/info").json()["features"]["session_continuity"])
+        body = client.post("/v1/turns", json={
+            "goal": "x", "session_id": "s2",
+            "principal": principal_dict()}).json()
+        self.assertNotIn("session_ignored", body["vertex"])
+        self.assertIn("session_id", body["vertex"], "开启后应回传会话定位")

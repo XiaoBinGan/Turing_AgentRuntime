@@ -569,8 +569,33 @@ def _missing_identity(body: Any, authed: Any) -> list[dict]:
 
 
 def _validation_payload(path: str, fields: list[dict]) -> dict:
-    return {"error": "validation_error", "detail": "缺少必填字段", "fields": fields,
-            "status": 422, "path": path}
+    """422 的统一形状。`detail` 必须**带字段名**。
+
+    早先这里写死 `"缺少必填字段"`，而 pydantic 那条分支（`post_turn` 里）用的是
+    `"缺少必填字段: goal"` —— 同一个状态码两种 detail 形状，透传层只取 `detail`
+    的上游于是有时能看见字段名、有时看不见。人读的那句话必须自足。
+    """
+    return {"error": "validation_error", "detail": _validation_detail(fields),
+            "fields": fields, "status": 422, "path": path}
+
+
+def _validation_detail(fields: list[dict]) -> str:
+    """422 的**人读**那句话。**必须点名字段**，两条 422 来源共用。
+
+    早先两条分支各写各的：pydantic 那条是 `缺少必填字段: goal`，语义那条写死
+    `缺少必填字段`。同一个状态码两种形状，只取 `detail` 的透传层于是有时看得见
+    字段名、有时看不见 —— 而"哪个字段"正是排障唯一需要的信息。
+    """
+    missing = [str(item.get("field") or "") for item in (fields or [])
+               if str(item.get("type") or "") == "missing"
+               and str(item.get("field") or "").strip()]
+    named = [str(item.get("field") or "") for item in (fields or [])
+             if str(item.get("field") or "").strip()]
+    if missing:
+        return f"缺少必填字段: {', '.join(missing)}"
+    if named:
+        return f"字段校验失败: {', '.join(named)}"
+    return "请求体校验失败"
 
 
 def _principal_conflict(body: PrincipalBody, authed: Principal) -> str:
@@ -3571,6 +3596,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     # 表达"count=0"，三种状态在响应里长得一模一样 —— 而 0009（包装后取私有
     # 属性）恰恰表现为 count: 0，于是同类回归还是看不出来。
     _tool_configured = getattr(gateway, "_tool_configured", None)
+    _session_enabled = getattr(gateway, "_session_enabled", None)
     _tool_registry = getattr(gateway, "_tool_registry", None)
     _tool_dispatcher = getattr(gateway, "_tool_dispatcher", None)
     _tool_loader_env = getattr(gateway, "_tool_loader_env", None)
@@ -3696,6 +3722,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     app.state.tool_dispatcher = _tool_dispatcher
     app.state.tool_loader_env = _tool_loader_env or {}
     app.state.tool_configured = _tool_configured
+    app.state.session_enabled = _session_enabled
 
     # ── Workflow 显式入口（B）的执行器 ──
     # **总是装配**（默认开启）：`/v1/workflows` 是确定性流程的正式入口，
@@ -3870,6 +3897,21 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
                          "detail": f"{type(exc).__name__}: {exc}",
                          "status": 500},
                 status_code=500)
+        # **`session_id` 被忽略时说出来。**
+        # 未装配会话层时它是静默无效的：上游以为"会话已承接"，直到发现模型
+        # 没有历史。不返回 422（老客户端带 sessionId 重试不该被拒），但必须
+        # 让调用方看见 —— `vertex.session_ignored` + 一条审计。
+        if (getattr(body, "session_id", None)
+                and not bool(getattr(app.state, "session_enabled", False))):
+            try:
+                result.vertex["session_ignored"] = True
+            except Exception:                    # noqa: BLE001 - 观测面 fail-open
+                pass
+            try:
+                logger.warn("session_ignored", session_id=str(body.session_id)[:64],
+                            reason="未配置 AGENT_RUNTIME_SESSION，会话不会承接")
+            except Exception:                    # noqa: BLE001
+                pass
         response = _result_response(result)
         _observe_http(metrics, "/v1/turns", response.status_code)
         return response
@@ -4511,6 +4553,9 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
                 "dependency_probes": True,
                 "signal_driven_shutdown": True,
                 "explicit_workflows": True,
+                # 会话多轮承接：**必须自述**，否则上游只能靠"发一轮看看有没有
+                # 历史"来猜。值取装配期的判断，不在端点里复制条件。
+                "session_continuity": bool(getattr(app.state, "session_enabled", False)),
             },
             "config": _env_snapshot(),          # 白名单 + scrub，绝不 dump os.environ
             "auth": _auth_snapshot(app.state),
@@ -4582,9 +4627,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             fields.append({"field": ".".join(loc) or "body",
                            "message": str(err.get("msg", "")),
                            "type": str(err.get("type", ""))})
-        missing = [item["field"] for item in fields if item["type"] == "missing"]
-        detail = (f"缺少必填字段: {', '.join(missing)}" if missing
-                  else "请求体校验失败")
+        detail = _validation_detail(fields)
         return JSONResponse(
             content={"error": "validation_error", "detail": detail,
                      "fields": fields, "status": 422, "path": request.url.path},
@@ -5369,6 +5412,13 @@ def build_gateway_from_env(*, logger: Any = None,
             raise RuntimeError(
                 f"AGENT_RUNTIME_SESSION=1 但会话层装配失败："
                 f"{type(exc).__name__}: {exc}") from exc
+    # **会话层是否装配**：`session_id` 被忽略时必须说出来，而不是静默吞掉。
+    # 上游以为"会话已承接"，直到发现模型没有历史 —— 这种静默最难查。
+    try:
+        gateway._session_enabled = bool(_truthy(e.get("AGENT_RUNTIME_SESSION")))
+    except Exception:                                      # noqa: BLE001
+        pass
+
     # 把 MCP 连接挂到 gateway 上，供 lifespan 退出时 close()。
     # 不挂的话子进程会变成孤儿 —— 只在 `ps` 里看得出来。
     try:

@@ -289,6 +289,42 @@ the previous `soak_test.py` whose criteria block raises `NameError` at exit —
 the very bug fixed in this commit's parent. And the criteria themselves are now
 covered by six cases, so "the soak says it passed" means something.
 
+### Vertex usage, cost accounting, session self-description, and a 422 that names fields
+
+Four items from a downstream task document. Three reproduced exactly as written;
+the fourth was half right.
+
+**`vertex` had no `usage`.** `budget.token` carried only total/used, so a caller
+could not separate input from output — and output is billed higher, so any cost
+derived from it is wrong. The split already existed in `state.usage`; `_usage_of`
+now lifts it out.
+
+**`budget.cost_usd.used` was always 0.** `Loop._accounting()` accumulated tokens
+and never read `last_cost_usd`, which `adapters/openai_compat.py` has computed
+all along — so the cost budget could never fire. Per-call cost now accumulates,
+rounded per call to avoid drift.
+
+Both: missing usage returns `{}` rather than zeros, because "not metered" and
+"metered as zero" are different facts.
+
+**`session_id` was silently ignored.** With the session layer off (the default),
+a request carrying `session_id` got a normal 200 and no indication the id did
+nothing — the upstream believes history is being carried until it notices the
+model has none. `/v1/info.features.session_continuity` now answers the question
+before the fact, and `vertex.session_ignored` plus a `session_ignored` log line
+answer it after.
+
+**The 422 detail did not name fields — half true.** Two paths produce a 422:
+pydantic body validation said `缺少必填字段: goal`, while `_validation_payload()`
+(auth, ctx_id) said only `缺少必填字段`. Same status, two shapes, and a
+proxy that forwards `detail` sees the field name in one case and not the other.
+Both now go through `_validation_detail()`: missing fields are named, invalid
+values name their field, and the bare sentence is gone.
+
+Verification: 2,390 tests, 11/11 demo scenarios (80/80), 55 HTTP cases, 8 gates
+green. Negative control: reverting the detail helper and the `session_ignored`
+assignment turns four cases red.
+
 ### `list_pending()` meant two things, and `/v1/tools` could not tell three states apart
 
 **`list_pending()` returned tombstones.** Its name promises "waiting to be

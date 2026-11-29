@@ -1364,6 +1364,35 @@ class Gateway:
         return out, list(getattr(verdict, "hits", ()) or ()), ""
 
     @staticmethod
+    def _usage_of(ctx: Any) -> dict:
+        """把 Loop 写进 Context 的 `usage` 摊平成 vertex 字段。
+
+        `vertex.budget.token` 只有 total/used，调用方只能把 used 当 input——
+        输出价通常更贵，成本一定算错。拆分数据早就在 `state.usage` 里，
+        这里只负责带出去；形状不对就返回 `{}`（不编 0，免得看起来像真的）。
+        """
+        get = getattr(ctx, "get", None)
+        if not callable(get):
+            return {}
+        try:
+            usage = get("usage")
+        except Exception:                               # noqa: BLE001
+            return {}
+        if not isinstance(usage, Mapping):
+            return {}
+        def _int(key: str) -> int:
+            value = usage.get(key)
+            return int(value) if _is_number(value) else 0
+        return {
+            "input_tokens": _int("input_tokens"),
+            "output_tokens": _int("output_tokens"),
+            "cache_hit_tokens": _int("cache_hit_tokens"),
+            "total_tokens": _int("total_tokens"),
+            "calls": _int("calls"),
+            "model": str(usage.get("model") or ""),
+        }
+
+    @staticmethod
     def _budget_of(ctx: Any, e: ExecCtx) -> dict:
         """成本/预算归因：优先读 Context（Loop 会把真实消耗写回去），退化到 ExecCtx。
 
@@ -1445,6 +1474,11 @@ class Gateway:
                     # 否则"残留 → 重跑 → 重复副作用"这条链又变成无声的。
                     turn.vertex["checkpoint_cleanup_error"] = (
                         f"{type(exc).__name__}: {exc}")
+        # 用量必须随 vertex 一起出去：budget.token 只有 total/used，
+        # 调用方无法区分 input/output（输出价更贵，成本必错）。
+        # Loop 早就算好了拆分，这里只是把它带出去；缺失就留空，不编 0。
+        if prepared is not None:
+            turn.vertex.setdefault("usage", self._usage_of(prepared.ctx))
         return self._finalize_result(turn, t0)
 
     def _make_side_effect_checkpoint(self, ctx_id: str) -> Any:

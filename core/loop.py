@@ -730,6 +730,15 @@ class Loop:
 
         # ③ token 记账 + usage 序列化
         e.budget.token_used += resp.usage.total
+        # 成本入账：适配器每次调用后暴露 `last_cost_usd`（openai_compat 有）。
+        # 早先只记 token、不记成本 —— `budget.cost_usd.used` 恒 0，上游拿到的
+        # 账本永远没有钱，成本预算（cost_total_usd）形同虚设。
+        try:
+            call_cost = float(getattr(self._llm, "last_cost_usd", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            call_cost = 0.0
+        if call_cost > 0:
+            e.budget.cost_used_usd = round(e.budget.cost_used_usd + call_cost, 6)
         prev = snap_before.get("usage") or {}
         if not isinstance(prev, Mapping):
             prev = {}
