@@ -1,0 +1,46 @@
+# HELP agent_runtime_up Runtime process is up (1 = alive)
+# TYPE agent_runtime_up gauge
+agent_runtime_up{version="0.8.0"} 1.0
+# HELP agent_runtime_workflow_running Workflows currently running
+# TYPE agent_runtime_workflow_running gauge
+agent_runtime_workflow_running 0.0
+# HELP agent_runtime_info Runtime build/config info (always 1)
+# TYPE agent_runtime_info gauge
+agent_runtime_info{rate_limit_distributed="false",version="0.8.0"} 1.0
+# HELP agent_runtime_turns_total Total turns
+# TYPE agent_runtime_turns_total counter
+agent_runtime_turns_total{ok="true",tenant="soak"} 1.4816371e+07
+# HELP agent_runtime_turns_created Total turns
+# TYPE agent_runtime_turns_created gauge
+agent_runtime_turns_created{ok="true",tenant="soak"} 1.795857990666732e+09
+# HELP agent_runtime_turn_duration_seconds Turn latency
+# TYPE agent_runtime_turn_duration_seconds histogram
+agent_runtime_turn_duration_seconds_bucket{le="0.005"} 1.475642e+07
+agent_runtime_turn_duration_seconds_bucket{le="0.01"} 1.4812396e+07
+agent_runtime_turn_duration_seconds_bucket{le="0.025"} 1.481637e+07
+agent_runtime_turn_duration_seconds_bucket{le="0.05"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="0.1"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="0.25"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="0.5"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="1.0"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="2.5"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="5.0"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="10.0"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_bucket{le="+Inf"} 1.4816371e+07
+agent_runtime_turn_duration_seconds_count 1.4816371e+07
+agent_runtime_turn_duration_seconds_sum 22866.47218317817
+# HELP agent_runtime_turn_duration_seconds_created Turn latency
+# TYPE agent_runtime_turn_duration_seconds_created gauge
+agent_runtime_turn_duration_seconds_created 1.7958579906668112e+09
+# HELP agent_runtime_turn_tokens_total Tokens consumed by turns
+# TYPE agent_runtime_turn_tokens_total counter
+agent_runtime_turn_tokens_total{tenant="soak"} 0.0
+# HELP agent_runtime_turn_tokens_created Tokens consumed by turns
+# TYPE agent_runtime_turn_tokens_created gauge
+agent_runtime_turn_tokens_created{tenant="soak"} 1.7958579906670256e+09
+# HELP agent_runtime_http_requests_total HTTP requests by path and status
+# TYPE agent_runtime_http_requests_total counter
+agent_runtime_http_requests_total{path="/v1/turns",status="200"} 1.4816371e+07
+# HELP agent_runtime_http_requests_created HTTP requests by path and status
+# TYPE agent_runtime_http_requests_created gauge
+agent_runtime_http_requests_created{path="/v1/turns",status="200"} 1.795857990671372e+09
