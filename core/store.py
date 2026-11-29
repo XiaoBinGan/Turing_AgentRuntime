@@ -48,6 +48,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import os
 import re
@@ -627,6 +628,86 @@ def load_tombstone_phase(store: Any, ctx_id: str) -> str | None:
         return str((json.loads(raw).get("data") or {}).get("phase") or "") or None
     except (TypeError, ValueError):
         return None
+
+
+class TombstoneSweeper:
+    """后台清理墓碑。`prune_tombstones()` 只有函数，没人定时调就等于没有。
+
+    为什么必须有后台任务：墓碑本身是免疫漏的（264 字节、不可续跑），但**没人删
+    就会攒**。一个每秒 20 回合的实例跑一周是 1200 万块墓碑 —— 目录里几千个文件
+    会让 `FileStore.list_pending()` 从"扫目录"变成"扫一个小时"，而这恰恰是
+    `/v1/contexts` 这类运维接口的底层调用。
+
+    纪律：
+      * **默认关**（`AGENT_RUNTIME_TOMBSTONE_TTL_S` 未设或 <=0）：清理是策略
+        决定，不是运行时替部署方拍板；
+      * 只删**墓碑**，不碰可续跑的快照（那是数据丢失）；
+      * 线程是 daemon + 可 stop：关停时必须 join，否则进程退出前还在写盘；
+      * 每轮打一条日志（`tombstones.swept`），清理数量是运维要看的事实。
+    """
+
+    def __init__(self, store: Any, *, ttl_s: float, interval_s: float = 3600.0,
+                 logger: Any = None, clock: Any = None) -> None:
+        if store is None:
+            raise ValueError("TombstoneSweeper 需要 store")
+        if float(ttl_s) <= 0:
+            raise ValueError("ttl_s 必须 > 0（要关就别构造它）")
+        self.store = store
+        self.ttl_s = float(ttl_s)
+        self.interval_s = max(1.0, float(interval_s))
+        self.logger = logger
+        self._clock = clock or (lambda: time.time() * 1000.0)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.sweeps = 0
+        self.removed = 0
+
+    def sweep_once(self) -> int:
+        """跑一轮。返回删除条数；异常吞掉但留痕（清理失败不该弄死服务）。"""
+        try:
+            n = prune_tombstones(self.store, older_than_s=self.ttl_s,
+                                  now_ms=self._clock())
+        except Exception as exc:              # noqa: BLE001
+            self._log("warn", "tombstones.sweep_failed",
+                      reason=f"{type(exc).__name__}: {exc}")
+            return 0
+        self.sweeps += 1
+        self.removed += n
+        if n:
+            self._log("info", "tombstones.swept", removed=n, ttl_s=self.ttl_s)
+        return n
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            self.sweep_once()
+
+    def start(self) -> "TombstoneSweeper":
+        if self._thread is not None:
+            return self
+        self._thread = threading.Thread(target=self._run, name="tombstone-sweeper",
+                                        daemon=True)
+        self._thread.start()
+        self._log("info", "tombstones.sweeper_started",
+                  ttl_s=self.ttl_s, interval_s=self.interval_s)
+        return self
+
+    def stop(self, timeout_s: float = 5.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout_s)
+            self._thread = None
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _log(self, level: str, event: str, **fields: Any) -> None:
+        if self.logger is None:
+            return
+        try:
+            getattr(self.logger, level)(event, **fields)
+        except Exception:                     # noqa: BLE001 - 观测面 fail-open
+            pass
 
 
 def prune_tombstones(store: Any, *, older_than_s: float = 0.0,

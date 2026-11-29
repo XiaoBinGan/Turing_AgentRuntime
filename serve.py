@@ -2498,7 +2498,10 @@ _ENV_ALLOWLIST = ("VECTOR_BACKEND", "VECTOR_DIM", "AGENT_RUNTIME_STORE",
                   "AGENT_RUNTIME_MAX_BODY_BYTES", "AGENT_RUNTIME_HTTP_RATE",
                   "AGENT_RUNTIME_REQUEST_TIMEOUT_S",
                   # workflow 的容量与后台线程数（同样是数字，没有密钥）
-                  "AGENT_RUNTIME_WORKFLOW_MAX", "AGENT_RUNTIME_WORKFLOW_WORKERS")
+                  "AGENT_RUNTIME_WORKFLOW_MAX", "AGENT_RUNTIME_WORKFLOW_WORKERS",
+                  # 墓碑清理：TTL 决定"留多久"，运维要能一眼看到开没开
+                  "AGENT_RUNTIME_TOMBSTONE_TTL_S",
+                  "AGENT_RUNTIME_TOMBSTONE_SWEEP_S")
 
 #: `/v1/info` 里自报"装没装"的第三方模块（可选依赖的可用性是部署事实）
 _MODULE_PROBES = ("fastapi", "uvicorn", "pydantic", "prometheus_client", "redis",
@@ -3537,6 +3540,32 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     # 注入 gateway 的测试路径（`built_here=False`）不包 Streaming，所以一直绿 ——
     # 21 处 `create_app(...)` 里 8 处传替身、3 处默认启动，默认启动那 3 处
     # 只测身份校验和 SSE，没有一处读 `/v1/tools`。
+    # ── 墓碑清理（可选，默认关）──────────────────────────────
+    # `AGENT_RUNTIME_TOMBSTONE_TTL_S` = 墓碑保留时长；不设或 <=0 表示不清理
+    # （策略由部署方决定，运行时不自作主张）。`AGENT_RUNTIME_TOMBSTONE_SWEEP_S`
+    # 是扫描间隔，默认 1 小时。
+    #
+    # 为什么要有它：`prune_tombstones()` 只是个函数，没人定时调就等于没有。
+    # 每秒 20 回合的实例一周能攒 1200 万块墓碑，`FileStore.list_pending()` 会从
+    # "扫目录"退化到"扫一小时" —— 而那正是 `/v1/contexts` 的底层调用。
+    _tombstone_sweeper = None
+    try:
+        _ttl_raw = str(os.environ.get("AGENT_RUNTIME_TOMBSTONE_TTL_S") or "0").strip()
+        _ttl = float(_ttl_raw) if _ttl_raw else 0.0
+        if _ttl > 0:
+            from core.store import TombstoneSweeper
+            _sweep_raw = str(os.environ.get("AGENT_RUNTIME_TOMBSTONE_SWEEP_S")
+                             or "3600").strip()
+            _tombstone_sweeper = TombstoneSweeper(
+                getattr(gateway, "store", None), ttl_s=_ttl,
+                interval_s=float(_sweep_raw or 3600), logger=logger)
+        elif _ttl < 0:
+            raise ValueError("AGENT_RUNTIME_TOMBSTONE_TTL_S 必须 >= 0")
+    except Exception as exc:                     # noqa: BLE001
+        # 配了却装不上 → 报错（静默不清理 = "以为会清"）。
+        raise RuntimeError(
+            f"墓碑清理装配失败：{type(exc).__name__}: {exc}") from exc
+
     _tool_registry = getattr(gateway, "_tool_registry", None)
     _tool_dispatcher = getattr(gateway, "_tool_dispatcher", None)
     _tool_loader_env = getattr(gateway, "_tool_loader_env", None)
@@ -3579,6 +3608,8 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         一定晚于 uvicorn 自己装的处理器（后装的生效，我们接管 SIGTERM）。
         """
         loop = asyncio.get_running_loop()
+        if _tombstone_sweeper is not None:
+            _tombstone_sweeper.start()
         server = getattr(app.state, "server", None)
         driver = SignalDriver(shutdown, logger=logger,
                               on_drained=_exit_server(server))
@@ -3604,6 +3635,12 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
                 logger.info("server.stopped", report=report)
             except Exception:           # noqa: BLE001
                 pass
+            # 先停墓碑清理线程：它每轮都读/删盘，留到最后可能在退出中途写盘。
+            if _tombstone_sweeper is not None:
+                try:
+                    _tombstone_sweeper.stop()
+                except Exception:       # noqa: BLE001 - 关停路径 fail-open
+                    pass
             # 收口 MCP 子进程：不关会变孤儿（只在 ps 里看得见，日志干净）。
             # 放在 drain 之后：正在跑的工具调用需要连接还活着。
             try:

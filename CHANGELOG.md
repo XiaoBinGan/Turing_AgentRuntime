@@ -289,6 +289,36 @@ the previous `soak_test.py` whose criteria block raises `NameError` at exit —
 the very bug fixed in this commit's parent. And the criteria themselves are now
 covered by six cases, so "the soak says it passed" means something.
 
+### Tombstone sweeping has a scheduler now
+
+`prune_tombstones()` shipped as a function with no caller, which is the same as
+not shipping it. Twenty turns a second is 1.2 million tombstones a week; a
+directory holding thousands of files turns `FileStore.list_pending()` from a
+directory scan into a minute-long crawl, and that call backs `/v1/contexts`.
+
+`TombstoneSweeper` runs a daemon thread that calls it on an interval, wired into
+the lifespan so it starts with the app and is joined before shutdown (it reads
+and deletes files — leaving it running during exit is how you get a half-written
+sweep). Configuration:
+
+| env | meaning | default |
+|---|---|---|
+| `AGENT_RUNTIME_TOMBSTONE_TTL_S` | how long tombstones are kept | unset = off |
+| `AGENT_RUNTIME_TOMBSTONE_SWEEP_S` | sweep interval | 3600 |
+
+Off by default: retention is a policy decision, not something a runtime should
+take on the operator's behalf. A negative TTL is a configuration error and
+refuses startup rather than silently meaning "never". The interval has a floor
+of one second so the thread cannot become a busy loop on an empty store, and
+each sweep that removes something logs `tombstones.swept`.
+
+Ten cases: a tombstone is small and marked, pruning leaves resumable snapshots
+alone, retention is honoured, the thread starts and joins, a non-positive TTL is
+refused, the setting shows up in `/v1/info`'s whitelist, and — the one that
+matters — after wiring, a tombstone written before startup is gone within a
+second of the lifespan entering. That last case fails if the thread is never
+started, which the earlier "config is visible" assertions would not catch.
+
 ### A finished turn left a checkpoint behind, and resuming it re-ran the turn
 
 Reported downstream with the file contents, and both halves reproduce.

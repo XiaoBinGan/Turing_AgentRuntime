@@ -256,6 +256,7 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 | `AGENT_RUNTIME_KNOWLEDGE='mod:fn'` | 文档入库 + BM25 检索 | 工厂返回 `[Document, ...]` | `search_knowledge` |
 | `AGENT_RUNTIME_SANDBOX_TOOL=1` | 命令执行沙箱 | 无（内置白名单） | `sandbox_run`（T2，需审批） |
 | `AGENT_RUNTIME_BLACKBOARD=1` | 多 agent 共享状态 | 有 Redis → 分布式，否则进程内 | `blackboard_read` |
+| `AGENT_RUNTIME_TOMBSTONE_TTL_S=604800` | 终态墓碑保留 7 天后自动清理（默认关） | `AGENT_RUNTIME_TOMBSTONE_SWEEP_S`（默认 3600） | — |
 
 **为什么默认关**：每一项都改变运行时语义。
 
