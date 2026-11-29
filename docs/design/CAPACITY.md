@@ -627,6 +627,37 @@ strip_reasoning=False: '用户问"2+2 等于几？只回答数字。" 需要只�
 
 **所以 `Usage.billable()` 在云端网关上可用、在 vLLM 上不可用。**
 
+### 5.2b 更正：vLLM 不是"不报"，是**默认不报**（有开关）
+
+§5.1 的结论原本写成"vLLM 完全不通过 usage API 暴露缓存"。**这句话过重了。**
+翻 243 上那个镜像（`vllm 0.18.1`）的源码，字段、数据、渲染逻辑**全都在**：
+
+```python
+# entrypoints/openai/cli_args.py:138
+enable_prompt_tokens_details: bool = False
+"""If set to True, enable prompt_tokens_details in usage."""
+
+# entrypoints/openai/chat_completion/serving.py:1606
+usage = UsageInfo(prompt_tokens=..., completion_tokens=..., total_tokens=...)
+if self.enable_prompt_tokens_details and final_res.num_cached_tokens:
+    usage.prompt_tokens_details = PromptTokenUsageInfo(
+        cached_tokens=final_res.num_cached_tokens
+    )
+```
+
+也就是说：**一个默认关闭的开关**，不是能力缺失。我们四组上游一次都没开过它。
+
+同时 §5.2 那张表里，云端网关那一行是**报**的（`usage.prompt_cache_hit_tokens`），
+而 adapter 早就解析了 —— 三种字段形态（DeepSeek 顶层 / OpenAI 嵌套 / Responses）
+各有测试，见 `tests/test_cache_usage_formats.py`（8 条）。所以
+"四组上游都不报"这句话**两处都不成立**。
+
+**还没做的那一件事**：在生成型 vLLM 上同时开
+`--enable-prefix-caching` 与 `--enable-prompt-tokens-details`，连发两次相同
+长 prompt，断言第二次 `cached_tokens > 0` 且 `Usage.billable()` 的
+`input_equivalent` 下降。当前卡在资源上：243 两张卡都被占（4090 剩 2.4G /
+5090 剩 8.1G，27B 需要 ~26G），HuggingFace 不可达（下不了小模型）。
+
 ### 5.3 兜底方案：从 `/metrics` 读累计值
 
 `adapters.openai_compat.scrape_prefix_cache_tokens(metrics_url)` 读 vLLM 的
@@ -763,11 +794,13 @@ A 写的轮次 B 读不到。`RedisStore` 早已实现却没有接进这个分�
   量级**仍未测 —— 12 小时排除不了"天级"漂移（连接池老化、时间戳溢出、
   日志轮转边界都不在这个窗口里）。
   <!-- checked: 2026-11-29 -->
-- **请求级 cache 字段**：`usage.prompt_tokens_details` 在**四组上游**里都是 null
-  （§5.1 的三组 + 243 上的 `Qwen3-VL-Embedding-2B`，实测三次完全相同的 1092-token
-  prompt 仍返回 `null`，且 `prefix_cache_queries_total` 恒为 0 —— 该部署未开
-  prefix caching，embedding 端点也不走这条路径）。累计值有 `/metrics` 兜底
-  （省 87.7%），但"单请求能省多少"仍然只能估。 <!-- checked: 2026-11-28 -->
+- **请求级 cache 字段（本地 vLLM）**：**不是不报，是默认不报。** 源码里
+  `enable_prompt_tokens_details` 默认 `False`（§5.2b），开了才写
+  `usage.prompt_tokens_details.cached_tokens`。云端网关那一组本来就报
+  （`prompt_cache_hit_tokens`），adapter 已支持（8 条格式测试）。
+  还差一次**生成型 + 双开关**的端到端复测：243 两张卡满载（4090 剩 2.4G /
+  5090 剩 8.1G，27B 需 ~26G）、HF 不可达无法下小模型。
+  <!-- checked: 2026-11-30 -->
 
 ---
 

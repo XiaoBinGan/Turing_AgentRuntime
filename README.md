@@ -409,8 +409,11 @@ CPU 仅 271% —— 请求在路上，不在处理。容量规划要先问"客�
 - **长稳 24 小时**：12 小时已跑满并通过全部判据（1481 万请求，无增长）；24 小时
   量级的漂移仍未测 —— 连接池老化、时间戳溢出、日志轮转边界都不在 12 小时窗口里。
   <!-- checked: 2026-11-29 -->
-- **请求级 cache 字段**：四组上游的 `usage.prompt_tokens_details` 都是 null，
-  单请求能省多少只能估；累计值有 `/metrics` 兜底（省 87.7%）。 <!-- checked: 2026-11-28 -->
+- **请求级 cache 字段（本地 vLLM）**：**不是不报，是默认不报** —— 源码里
+  `enable_prompt_tokens_details` 默认 `False`，开了才写
+  `usage.prompt_tokens_details.cached_tokens`；云端网关那组本来就报，adapter 已支持
+  （8 条格式测试）。还差一次生成型 + 双开关的端到端复测（243 GPU 满载）。
+  <!-- checked: 2026-11-30 -->
 
 细节（含一个我不得不撤回的错误结论）见 `docs/design/CAPACITY.md`。
 
