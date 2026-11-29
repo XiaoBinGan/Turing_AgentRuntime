@@ -264,6 +264,10 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 - `RESOURCES` / `KNOWLEDGE` 把外部内容暴露给模型，是权限面扩张
 - `SANDBOX_TOOL` 默认 **T2**，即"要人工审批才能执行" —— 这是刻意的
 - `BLACKBOARD` 在多副本下需要共享 KV 才有意义
+- `TOMBSTONE_TTL_S` 不设 = **墓碑永久保留**。每块约 264 字节，不清不会坏，但目录里
+  攒到几千个之后 `list_pending()` 会明显变慢（它要读 payload 判断终态，而墓碑本来
+  就不可续跑）。生产建议设一个保留期（如 `604800` = 7 天）；清理只删墓碑，
+  可续跑的快照一块都不碰。
 
 ### 接入示例
 

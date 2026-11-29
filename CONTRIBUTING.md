@@ -118,3 +118,13 @@ The dispatcher incremented _turn_calls outside any lock, so concurrent
 invocations read the same `used` value and the limit was bypassed.
 Measured: limit=10 accepted 40 calls.
 ```
+
+**Write the body to a file and pass `-F`.** Commit messages here quote
+identifiers in backticks, and `git commit -m "…`budget.token`…"` hands those
+backticks to the shell — it runs them as command substitution and commits the
+result with the words missing. It happened, the log showed
+`budget.token: command not found` instead of the sentence. So:
+
+```bash
+git commit -F /tmp/msg.txt          # not -m "…"
+```
