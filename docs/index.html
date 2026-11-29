@@ -335,7 +335,7 @@ footer a{color:var(--fg2)}
         <h3>未验证</h3>
         <table style="margin-top:12px">
           <tbody>
-            <tr><td>请求级 cache 字段（本地 vLLM）</td><td><span class="tag part">默认不报，需 --enable-prompt-tokens-details；带开关的实测待做</span></td></tr>
+            <tr><td>请求级 cache 字段（本地 vLLM）</td><td><span class="tag part">开关已验；27B 是 Mamba 混合，prefix cache 命中率恒 0，需标准 attention 模型复测</span></td></tr>
             <tr><td>长稳 24 小时</td><td><span class="tag part">12 小时已跑满；24 小时量级没跑</span></td></tr>
           </tbody>
         </table>

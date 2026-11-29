@@ -652,11 +652,45 @@ if self.enable_prompt_tokens_details and final_res.num_cached_tokens:
 各有测试，见 `tests/test_cache_usage_formats.py`（8 条）。所以
 "四组上游都不报"这句话**两处都不成立**。
 
-**还没做的那一件事**：在生成型 vLLM 上同时开
-`--enable-prefix-caching` 与 `--enable-prompt-tokens-details`，连发两次相同
-长 prompt，断言第二次 `cached_tokens > 0` 且 `Usage.billable()` 的
-`input_equivalent` 下降。当前卡在资源上：243 两张卡都被占（4090 剩 2.4G /
-5090 剩 8.1G，27B 需要 ~26G），HuggingFace 不可达（下不了小模型）。
+**做了一次，结论是"字段确实存在，但缓存没命中"**（2026-11-30，243 GPU0）：
+
+条件：`vllm 0.18.1` + `Qwen3.8-27B W4A16`（`Qwen3_5ForConditionalGeneration`，
+**Mamba 混合架构**），显式开了两个开关 —— 启动日志确认生效：
+
+```
+non-default args: {..., 'enable_prompt_tokens_details': True,
+                        'enable_prefix_caching': True}
+```
+
+同一段 684-token prompt 连发三次（再补两次 206-token 的）：
+
+| 观测 | 值 |
+|---|---|
+| `prefix_cache_queries_total` | **2,472**（每次都计入查询） |
+| `prefix_cache_hits_total` | **0** |
+| `prompt_tokens_cached_total` | **0** |
+| `usage.prompt_tokens_details` | **null**（三次都是） |
+
+引擎自己的日志说明了原因：
+
+```
+WARNING config.py:372  Mamba cache mode is set to 'align' for
+  Qwen3_5ForConditionalGeneration by default when prefix caching is enabled
+WARNING config.py:392  Prefix caching in Mamba cache 'align' mode is currently
+  enabled. Its support for Mamba layers is experimental.
+...  Prefix cache hit rate: 0.0%
+```
+
+**所以这条的准确状态是**：vLLM 的请求级字段受 `enable_prompt_tokens_details`
+控制（§5.2b 的源码证据成立），但**命中数为 0 时它仍然是 null** ——
+`if self.enable_prompt_tokens_details and final_res.num_cached_tokens` 的第二
+个条件不成立。而在这个 Mamba 混合模型上，prefix cache 命中率实测 **恒 0**。
+
+要看到非 null 的 `cached_tokens`，需要一个**标准 attention 的文本生成模型**
+（不是 Mamba 混合、不是 embedding）。当前 243 上没有：本地只有
+`Qwen3-VL-Embedding-*` / `Reranker-*` 与这个 27B 混合模型，HuggingFace 不可达
+（`curl huggingface.co` 超时），所以**下不了小模型**。这一条因此仍然开放，
+但开放的原因从"不知道字段存不存在"变成了"没有合适的模型来产生命中"。
 
 ### 5.3 兜底方案：从 `/metrics` 读累计值
 
@@ -794,12 +828,11 @@ A 写的轮次 B 读不到。`RedisStore` 早已实现却没有接进这个分�
   量级**仍未测 —— 12 小时排除不了"天级"漂移（连接池老化、时间戳溢出、
   日志轮转边界都不在这个窗口里）。
   <!-- checked: 2026-11-29 -->
-- **请求级 cache 字段（本地 vLLM）**：**不是不报，是默认不报。** 源码里
-  `enable_prompt_tokens_details` 默认 `False`（§5.2b），开了才写
-  `usage.prompt_tokens_details.cached_tokens`。云端网关那一组本来就报
-  （`prompt_cache_hit_tokens`），adapter 已支持（8 条格式测试）。
-  还差一次**生成型 + 双开关**的端到端复测：243 两张卡满载（4090 剩 2.4G /
-  5090 剩 8.1G，27B 需 ~26G）、HF 不可达无法下小模型。
+- **请求级 cache 字段（本地 vLLM）**：字段存在且开关生效（源码 + 启动日志双证，
+  §5.2b），但 **27B 那个 Mamba 混合模型的 prefix cache 命中率实测恒 0**
+  （queries 2,472 / hits 0），命中为 0 时 vLLM 仍写 `null`。要看到非 null
+  需要一个**标准 attention 的文本生成模型**，本地没有、HF 不可达下不了。
+  云端网关那组本来就报（`prompt_cache_hit_tokens`），adapter 已支持（8 条测试）。
   <!-- checked: 2026-11-30 -->
 
 ---

@@ -409,10 +409,10 @@ CPU 仅 271% —— 请求在路上，不在处理。容量规划要先问"客�
 - **长稳 24 小时**：12 小时已跑满并通过全部判据（1481 万请求，无增长）；24 小时
   量级的漂移仍未测 —— 连接池老化、时间戳溢出、日志轮转边界都不在 12 小时窗口里。
   <!-- checked: 2026-11-29 -->
-- **请求级 cache 字段（本地 vLLM）**：**不是不报，是默认不报** —— 源码里
-  `enable_prompt_tokens_details` 默认 `False`，开了才写
-  `usage.prompt_tokens_details.cached_tokens`；云端网关那组本来就报，adapter 已支持
-  （8 条格式测试）。还差一次生成型 + 双开关的端到端复测（243 GPU 满载）。
+- **请求级 cache 字段（本地 vLLM）**：字段与开关都在（`enable_prompt_tokens_details`，
+  默认 `False`），实测开了之后 **27B 那个 Mamba 混合模型的 prefix cache 命中率恒 0**
+  （queries 2,472 / hits 0），命中为 0 时 vLLM 仍写 `null`。要看到非 null 需
+  标准 attention 的文本模型，本地没有、HF 不可达。云端那组本来就报，adapter 已支持。
   <!-- checked: 2026-11-30 -->
 
 细节（含一个我不得不撤回的错误结论）见 `docs/design/CAPACITY.md`。
