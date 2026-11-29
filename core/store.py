@@ -304,13 +304,23 @@ class MemoryStore:
         validate_ctx_id(ctx_id)
         return self._entries.pop(ctx_id, None) is not None
 
-    def list_pending(self) -> list[str]:
-        """按 saved_at 升序（同一毫秒按 ctx_id 兜底，保证确定性）。"""
+    def list_all(self) -> list[str]:
+        """**全部**落盘点（含终态墓碑）。给清理/巡检用。"""
         items = sorted(
             self._entries.items(),
             key=lambda kv: (kv[1]["saved_at"], kv[0]),
         )
         return [ctx_id for ctx_id, _ in items]
+
+    def list_pending(self) -> list[str]:
+        """**真的待续跑** —— 终端墓碑不在里面。
+
+        名字即契约：`pending` = 等着被续跑。早先这里返回全部（含墓碑），
+        于是运维按名字遍历"待处理"时，会对已完成的回合白跑一遍 resume
+        （墓碑一律 409）。墓碑要能被清理扫到 → 用 `list_all()`。
+        """
+        return [ctx_id for ctx_id in self.list_all()
+                if not is_terminal_payload(self._entries[ctx_id]["payload"])]
 
     # ── 附加查询（不在 Protocol 里，编排层按需用）────────────
     def saved_at(self, ctx_id: str) -> float | None:
@@ -417,8 +427,22 @@ class FileStore:
                 pass
         return removed
 
+    def list_all(self) -> list[str]:
+        """**全部**落盘点（含终态墓碑）。`prune_tombstones` 走这个。"""
+        entries: list[tuple[float, str]] = []
+        for path in self.root.glob(f"*{_FILE_SUFFIX}"):
+            ctx_id = path.name[: -len(_FILE_SUFFIX)]
+            if not _RE_CTX_ID.match(ctx_id):     # 非法命名的垃圾文件，不认
+                continue
+            entries.append((self._saved_at_or_mtime(path), ctx_id))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return [ctx_id for _, ctx_id in entries]
+
     def list_pending(self) -> list[str]:
-        """按 saved_at 升序返回所有 ctx_id。
+        """**真的待续跑** —— 终端墓碑不在里面（读 payload 判断）。
+
+        代价：每个文件多一次读+解析。墓碑由 `TombstoneSweeper` 按保留期清掉，
+        所以这个开销有上界；换来的是"按名字用不会白跑"。
 
         只认 `*.json`。坏文件**照样列出来**（它的 id 是一个待处理项，会不会读到
         是 `load()` 的事），排序时读不出 saved_at 就用 mtime 兜底 —— 一个坏文件
@@ -431,7 +455,15 @@ class FileStore:
                 continue
             entries.append((self._saved_at_or_mtime(path), ctx_id))
         entries.sort(key=lambda item: (item[0], item[1]))
-        return [ctx_id for _, ctx_id in entries]
+        pending: list[str] = []
+        for _saved, ctx_id in entries:
+            try:
+                if is_terminal_payload(self.load(ctx_id)):
+                    continue
+            except Exception:            # noqa: BLE001 —— 读不出来就当待处理
+                pass
+            pending.append(ctx_id)
+        return pending
 
     # ── 附加查询 ───────────────────────────────────────────
     def saved_at(self, ctx_id: str) -> float | None:
@@ -616,6 +648,28 @@ def is_tombstone(payload: Any) -> bool:
     return isinstance(doc, dict) and bool(doc.get(_TOMBSTONE_KEY))
 
 
+def is_terminal_payload(payload: Any) -> bool:
+    """这份落盘还能不能续跑？不能就是"终态"。
+
+    两种都算终态：
+      * 墓碑（`terminal: true`）—— 新写入的；
+      * phase 已是 `DONE` / `ABORTED` 的**完整快照** —— 旧版本留下的残留
+        （那正是 0014 的场景：跑完了但没删）。只看墓碑标记会漏掉它们，
+        于是 `list_pending()` 里又会出现"能被 resume 但只会拿到 409"的条目。
+    """
+    if is_tombstone(payload):
+        return True
+    try:
+        doc = json.loads(payload) if isinstance(payload, str) else payload
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    data = doc.get("data") or {}
+    phase = data.get("phase") if isinstance(data, dict) else None
+    return str(getattr(phase, "value", phase) or "") in TERMINAL_PHASES
+
+
 def load_tombstone_phase(store: Any, ctx_id: str) -> str | None:
     """墓碑的 phase（DONE / ABORTED）；不是墓碑或不存在返回 None。"""
     try:
@@ -719,7 +773,8 @@ def prune_tombstones(store: Any, *, older_than_s: float = 0.0,
     """
     now = now_ms if now_ms is not None else time.time() * 1000.0
     removed = 0
-    for ctx_id in list(store.list_pending()):
+    lister = getattr(store, "list_all", None) or store.list_pending
+    for ctx_id in list(lister()):
         try:
             raw = store.load(ctx_id)
         except Exception:               # noqa: BLE001

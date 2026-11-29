@@ -272,6 +272,49 @@ class TestInfoOnDefaultStartup(_WithTools):
         self.assertEqual(wf["tracked"], 0)
 
 
+class TestToolsThreeStates(_WithTools):
+    """`/v1/tools` 必须能区分三种状态 —— 早先它们长得一模一样。
+
+    | 状态 | count | 语义 |
+    |---|---|---|
+    | 未配置 `AGENT_RUNTIME_TOOLS` | 0 | 合法部署（空工具表） |
+    | 配置了但加载到 0 个 | 0 | **可疑**：YAML 写错 / import 路径错 |
+    | 配置了且有工具 | n | 正常 |
+
+    为什么必须分开：0009 那个 bug（包装后取私有属性）的表征正是 `count: 0`。
+    三种状态无法区分时，同类回归在响应里仍然是"看起来一切正常"。
+    """
+
+    def _client_for(self, env: dict) -> TestClient:
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, env, clear=False):
+            gw = serve.build_gateway_from_env(logger=None)
+            return TestClient(serve.create_app(gateway=gw, logger=None,
+                                               auth_required=False))
+
+    def test_unconfigured_says_legal(self) -> None:
+        body = self._client_for({}).get("/v1/tools").json()
+        self.assertEqual(body["count"], 0)
+        self.assertFalse(body.get("configured"))
+        self.assertIn("未配置", body.get("note", ""))
+
+    def test_configured_but_empty_is_a_warning(self) -> None:
+        empty = pathlib.Path(self.tmp, "empty.yaml")
+        empty.write_text("version: 1\ntools: []\n")
+        body = self._client_for({"AGENT_RUNTIME_TOOLS": str(empty)}).get("/v1/tools").json()
+        self.assertEqual(body["count"], 0)
+        self.assertTrue(body.get("configured"))
+        self.assertEqual(body.get("warning"), "configured_but_empty")
+        self.assertIn("0 个工具", body.get("note", ""))
+
+    def test_configured_with_tools_has_no_note(self) -> None:
+        body = self._client_for({"AGENT_RUNTIME_TOOLS": str(self.yaml)}).get("/v1/tools").json()
+        self.assertEqual(body["count"], 2)
+        self.assertTrue(body.get("configured"))
+        self.assertNotIn("note", body, "有工具时不该出现说明性 note")
+
+
 class TestWhoamiDisabled(unittest.TestCase):
     def test_404_with_explanation(self) -> None:
         """状态码仍是 404（能力不存在），但 body 说清为什么、怎么开。

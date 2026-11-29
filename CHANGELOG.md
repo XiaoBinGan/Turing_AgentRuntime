@@ -289,6 +289,38 @@ the previous `soak_test.py` whose criteria block raises `NameError` at exit —
 the very bug fixed in this commit's parent. And the criteria themselves are now
 covered by six cases, so "the soak says it passed" means something.
 
+### `list_pending()` meant two things, and `/v1/tools` could not tell three states apart
+
+**`list_pending()` returned tombstones.** Its name promises "waiting to be
+resumed"; after the tombstone change it also returned finished turns, so
+anything iterating it to resume work got 409s for turns that were already done.
+The function was serving two needs: `prune_tombstones()` wanted everything, and
+callers following the name wanted only what is actually resumable.
+
+There are two listings now. `list_pending()` returns only resumable state —
+filtering by `terminal` **or** by a terminal `phase`, because old leftovers from
+the pre-tombstone bug carry `DONE` without the marker and would otherwise creep
+back in. `list_all()` returns everything, and pruning uses it. SQLite and Redis
+filter on the `phase` column / meta, with `phase IS NULL` explicitly included —
+`NULL NOT IN (...)` is NULL in SQL, so a payload whose phase cannot be parsed
+would have silently vanished from the pending list.
+
+**`/v1/tools` collapsed three states into `count: 0`.** Unconfigured (a legal
+deployment), configured but loading zero tools (a broken YAML or import path),
+and configured with tools all rendered identically — and 0009's symptom was
+exactly `count: 0`. The response now carries `configured`, plus a note and a
+`warning: configured_but_empty` when a configured table came up empty:
+
+| state | count | configured | note |
+|---|---|---|---|
+| unset | 0 | false | 未配置（空工具表是合法部署） |
+| set, loads nothing | 0 | true | 已配置但加载到 0 个工具 + warning |
+| set, has tools | n | true | — |
+
+Verification: 2,381 tests, 11/11 demo scenarios (80/80), 55 HTTP cases, 8 gates
+green. Negative control: reverting `list_pending()` to the full listing turns
+three cases in `tests/test_store_listing.py` red.
+
 ### Tombstone sweeping has a scheduler now
 
 `prune_tombstones()` shipped as a function with no caller, which is the same as

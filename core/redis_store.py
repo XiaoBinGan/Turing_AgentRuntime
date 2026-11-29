@@ -295,14 +295,21 @@ class RedisStore:
             self.deletes += 1
         return bool(removed)
 
+    def list_all(self) -> list[str]:
+        """**全部**（含终态墓碑）。清理/巡检用。"""
+        rows = self._entries()
+        rows.sort(key=lambda r: (r["saved_at"], r["ctx_id"]))
+        return [r["ctx_id"] for r in rows]
+
     def list_pending(self) -> list[str]:
-        """按 `(saved_at, ctx_id)` **升序**（与 FileStore / SQLiteStore 一致）。
+        """**真的待续跑** —— 终态墓碑不在里面（meta 里带 phase）。
 
         走索引集合，不做全库 SCAN；顺手把"既没 meta 也没 payload"的成员踢掉。
         """
         rows = self._entries()
         rows.sort(key=lambda r: (r["saved_at"], r["ctx_id"]))
-        return [r["ctx_id"] for r in rows]
+        return [r["ctx_id"] for r in rows
+                if str(r.get("phase") or "") not in ("DONE", "ABORTED")]
 
     # ── 扩展查询 ───────────────────────────────────────────
     def list_by_tenant(self, tenant: str, *, limit: int = _DEFAULT_LIMIT) -> list[dict]:

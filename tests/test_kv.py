@@ -1412,7 +1412,11 @@ class TestRedisStore(unittest.TestCase):
         self.assertEqual(row["tenant"], "acme")
         self.assertEqual(row["task_id"], "task_1")
         self.assertEqual(sorted(self.store.stats()["by_tenant"]), ["<none>", "acme"])
-        self.assertEqual(self.store.list_pending(), ["junk", "good"])
+        # `good` 的 phase 是 DONE → 它是终态，不在"待续跑"里（但 list_all 里还在）。
+        # 这条断言在语义从"全部"改成"真的待续跑"时跟着改了：
+        # 名字说 pending，就不该把已完成的回合列进来。
+        self.assertEqual(self.store.list_pending(), ["junk"])
+        self.assertEqual(sorted(self.store.list_all()), ["good", "junk"])
 
 
 if __name__ == "__main__":  # pragma: no cover

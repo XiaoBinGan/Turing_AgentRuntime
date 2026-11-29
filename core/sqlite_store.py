@@ -142,7 +142,16 @@ _SQL_SELECT_ONE = (
 
 _SQL_DELETE = "DELETE FROM contexts WHERE ctx_id = ?"
 
-_SQL_LIST_PENDING = "SELECT ctx_id FROM contexts ORDER BY saved_at ASC, ctx_id ASC"
+_SQL_LIST_ALL = "SELECT ctx_id FROM contexts ORDER BY saved_at ASC, ctx_id ASC"
+#: `list_pending` = **真的待续跑**：终态（DONE/ABORTED）是墓碑，不在里面。
+#: 走 `phase` 列（save 时从 payload 抽出来），不用读 payload。
+# 注意 `phase IS NULL`：坏 payload（解析不出 phase）也要算待处理 ——
+# 它是"读不出来"，不是"已完成"。`NULL NOT IN (...)` 在 SQL 里是 NULL（不为真），
+# 不加这一支就会让坏条目从清单里静默消失。
+_SQL_LIST_PENDING = (
+    "SELECT ctx_id FROM contexts WHERE phase IS NULL "
+    "OR phase NOT IN ('DONE', 'ABORTED') "
+    "ORDER BY saved_at ASC, ctx_id ASC")
 
 _SQL_LIST_RECENT = (
     "SELECT ctx_id, saved_at, phase, task_id, tenant, schema_version FROM contexts "
@@ -507,8 +516,18 @@ class SQLiteStore:
                 self.deletes += 1
         return removed
 
+    def list_all(self) -> list[str]:
+        """**全部**（含终态墓碑）。清理/巡检用。"""
+        with self._use() as conn:
+            rows = conn.execute(_SQL_LIST_ALL).fetchall()
+        return [row[0] for row in rows]
+
     def list_pending(self) -> list[str]:
-        """按 `saved_at` 升序（同毫秒按 ctx_id 兜底，保证确定性）。"""
+        """**真的待续跑** —— 终态墓碑不在里面（按 `phase` 列过滤）。
+
+        名字即契约：`pending` = 等着被续跑。走到墓碑上只会拿到 409，
+        对调用方是白跑一趟。
+        """
         with self._use() as conn:
             rows = conn.execute(_SQL_LIST_PENDING).fetchall()
         return [row[0] for row in rows]

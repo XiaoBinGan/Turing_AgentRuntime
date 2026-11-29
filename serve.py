@@ -3566,6 +3566,11 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         raise RuntimeError(
             f"墓碑清理装配失败：{type(exc).__name__}: {exc}") from exc
 
+    # **工具表是三态，不是两态**：未配置（合法部署）/ 配置了但加载到 0 个
+    # （YAML 写错、import 路径错）/ 配置了且有工具。早先 `/v1/tools` 只能
+    # 表达"count=0"，三种状态在响应里长得一模一样 —— 而 0009（包装后取私有
+    # 属性）恰恰表现为 count: 0，于是同类回归还是看不出来。
+    _tool_configured = getattr(gateway, "_tool_configured", None)
     _tool_registry = getattr(gateway, "_tool_registry", None)
     _tool_dispatcher = getattr(gateway, "_tool_dispatcher", None)
     _tool_loader_env = getattr(gateway, "_tool_loader_env", None)
@@ -3690,6 +3695,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     app.state.tools = _tool_registry
     app.state.tool_dispatcher = _tool_dispatcher
     app.state.tool_loader_env = _tool_loader_env or {}
+    app.state.tool_configured = _tool_configured
 
     # ── Workflow 显式入口（B）的执行器 ──
     # **总是装配**（默认开启）：`/v1/workflows` 是确定性流程的正式入口，
@@ -3885,18 +3891,31 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         """
         registry = getattr(app.state, "tools", None)
         names = getattr(registry, "names", None)
+        configured = getattr(app.state, "tool_configured", None)
         if registry is None or not callable(names):
             # 没装配工具表是**合法状态**（serve 默认不配 tools.yaml）。
             # 200 + 空表，而不是 404：能力存在，只是这一项为空。
             return JSONResponse(content={"tools": [], "count": 0,
+                                         "configured": bool(configured),
                                          "note": "本实例未装配工具表"}, status_code=200)
         views = [_tool_public_view(m) for m in registry.manifests()]
         views.sort(key=lambda v: (v["risk_level"], v["name"]))
-        return JSONResponse(content={
+        body: dict[str, Any] = {
             "tools": views,
             "count": len(views),
             "needs_approval": sum(1 for v in views if v["needs_approval"]),
-        }, status_code=200)
+        }
+        if configured is not None:
+            body["configured"] = bool(configured)
+        if not views:
+            # **空表有两种含义，必须说清是哪一种。**
+            if configured:
+                body["note"] = ("已配置 AGENT_RUNTIME_TOOLS，但加载到 0 个工具"
+                                "（检查 YAML 形状与 import 路径）")
+                body["warning"] = "configured_but_empty"
+            else:
+                body["note"] = "未配置 AGENT_RUNTIME_TOOLS（空工具表是合法部署）"
+        return JSONResponse(content=body, status_code=200)
 
     # ── ①d 工具热加载（管理动作，独立门槛）──────────────────
     if app.state.admin_token:
@@ -5363,6 +5382,9 @@ def build_gateway_from_env(*, logger: Any = None,
     # 而 app 在上一层 —— 这里没有 app 可写。
     try:
         gateway._tool_registry = registry               # noqa: SLF001
+        #: 配置里到底指没指 `AGENT_RUNTIME_TOOLS`（决定 /v1/tools 的 note 走哪支）
+        gateway._tool_configured = bool(                    # noqa: SLF001
+            str(e.get("AGENT_RUNTIME_TOOLS") or "").strip())
         gateway._tool_dispatcher = dispatcher           # noqa: SLF001
         gateway._tool_loader_env = dict(e) if hasattr(e, "keys") else {}
     except Exception:                                      # noqa: BLE001
