@@ -289,6 +289,45 @@ the previous `soak_test.py` whose criteria block raises `NameError` at exit —
 the very bug fixed in this commit's parent. And the criteria themselves are now
 covered by six cases, so "the soak says it passed" means something.
 
+### A finished turn left a checkpoint behind, and resuming it re-ran the turn
+
+Reported downstream with the file contents, and both halves reproduce.
+
+**The residue.** Checkpoints are written *after a non-read-only tool succeeds* —
+at that moment the phase is still `EXECUTING`. If the turn then finishes
+normally, that mid-flight snapshot was the last write and nothing removed it:
+
+```
+store/ctx_….json → data.phase = "EXECUTING", patch_log = 25 entries,
+                   pending_confirmation = null
+```
+
+`list_pending()` therefore advertised a completed turn as resumable.
+
+**The re-run.** `_resolve_context` decides between `loop.resume` and `loop.run`
+on `phase == WAITING_USER`. For the leftover snapshot that test is false, so
+`/v1/turns/{ctx_id}/resume` fell through to `loop.run(goal, ctx, e)` — a full
+replay — and answered 200. With the scripted model re-issuing the same tool call
+the side-effect file grew from 1 byte to 2: **approved once, executed twice**,
+which is the exact thing the approval gate exists to prevent. `serve.py`'s
+docstring had promised 409 here since the endpoint was written; the branch did
+not exist.
+
+Fixes: `_finalize` deletes the checkpoint when the turn ends in `DONE` /
+`ABORTED` (budget/step/partial outcomes keep it — resuming those is legitimate),
+and a resume carrying a `decision` against a non-suspended context is rejected
+as `resume_not_pending` → 409, with `phase` reported honestly. The
+crash-recovery path is untouched: `resume_from_store` without a decision still
+runs, because a crashed turn is genuinely unfinished.
+
+Four cases in `tests/test_checkpoint_lifecycle.py` pin it: no checkpoint after
+DONE, checkpoint survives while suspended, resume-after-DONE is 404 with no
+re-execution, and a stale `EXECUTING` checkpoint answers 409. Three existing
+cases changed meaning — they asserted "a checkpoint exists after a completed
+turn", which was the bug — and now assert the save happened *and* nothing
+lingers; the `reason` case now inspects a checkpoint from a crashed turn, the
+only situation where one should still exist.
+
 ### Three silent degradations, reported downstream
 
 **`STORE_PATH` and `STORE_ROOT` are not interchangeable.** `sqlite` reads

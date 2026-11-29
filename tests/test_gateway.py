@@ -558,6 +558,9 @@ class TestResume(unittest.TestCase):
         self.assertTrue(res.ok, res.error)
         self.assertIs(loop.last_resume_decision, False)
 
+        # 第一次 resume 之后 FakeLoop 返回 DONE → Gateway 会把落盘点删掉
+        # （DONE 不该留检查点）。要验第二件事（非法 decision 值）得重新放一份。
+        store.payloads["ctx_susp"] = _serialized_ctx(phase=Phase.WAITING_USER)
         bad = gw.handle(request(ctx_id="ctx_susp", decision="maybe"))
         self.assertFalse(bad.ok)
         self.assertTrue(bad.error.startswith("input_blocked"), bad.error)

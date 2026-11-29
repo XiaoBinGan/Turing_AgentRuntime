@@ -93,7 +93,11 @@ class TestSideEffectCheckpoints(unittest.TestCase):
                         lambda a, e: {"ok": 1}))
         gw = gateway(reg, ScriptedLLM([call("deploy", {"env": "prod"})]), store)
         gw.handle({"goal": "x", "principal": P})
-        self.assertEqual(len(list_resumable(store)), 1, "写工具成功后必须落盘")
+        # 写工具成功后**落盘动作必须发生**（崩溃恢复的前提），但回合已经正常
+        # 结束 → 这份中途快照（phase=EXECUTING）不该留在盘上：留着就会让
+        # `list_pending()` 把已完成的回合报成待续跑，且拿它 resume 会重跑。
+        self.assertGreaterEqual(store.saves, 1, "写工具成功后必须落盘过")
+        self.assertEqual(list_resumable(store), [], "DONE 之后不该残留")
 
     def test_multiple_side_effects_each_checkpoint(self):
         """每次写操作各落一份 —— 不是"一次就够"。
@@ -111,7 +115,8 @@ class TestSideEffectCheckpoints(unittest.TestCase):
         ]), store)
         gw.handle({"goal": "x", "principal": P})
         self.assertEqual(store.saves, 3, f"应落 3 次，实际 {store.saves}")
-        self.assertEqual(len(list_resumable(store)), 1, "同一 ctx_id 只一个键")
+        self.assertEqual(list_resumable(store), [],
+                         "回合已结束：中途快照不该残留（否则会被当成待续跑）")
 
     def test_irreversible_triggers(self):
         store = MemoryStore()
@@ -119,7 +124,8 @@ class TestSideEffectCheckpoints(unittest.TestCase):
                         lambda a, e: {"ok": 1}))
         gw = gateway(reg, ScriptedLLM([call("drop_db")]), store)
         gw.handle({"goal": "x", "principal": P})
-        self.assertEqual(len(list_resumable(store)), 1, "不可逆操作更要落盘")
+        self.assertGreaterEqual(store.saves, 1, "不可逆操作更要落盘过")
+        self.assertEqual(list_resumable(store), [], "正常结束后不留中途快照")
 
     def test_failed_side_effect_no_checkpoint(self):
         """**失败**的写操作不落盘 —— 它没生效，落盘只会误导恢复。"""
@@ -152,11 +158,18 @@ class TestCrashRecoveryValue(unittest.TestCase):
         self.assertIn(("deploy", "ok"), obs)
 
     def test_reason_mentions_tool(self):
-        """落盘 reason 要写明**哪个工具** —— 恢复时第一眼要能看懂。"""
+        """落盘 reason 要写明**哪个工具** —— 恢复时第一眼要能看懂。
+
+        **必须在"崩溃"场景下看**：正常结束的回合会把自己那份中途快照删掉
+        （见 `TestSideEffectCheckpoints` 的断言），只有"写完之后进程没跑完"
+        才留得下来 —— 而这也正是这条 reason 存在的唯一场景。
+        """
         store = MemoryStore()
         reg = registry((manifest("restart_svc", SideEffect.MUTATING, RiskTier.T1_LOW),
                         lambda a, e: {"ok": 1}))
-        gw = gateway(reg, ScriptedLLM([call("restart_svc")]), store)
+        gw = gateway(reg, ScriptedLLM([call("restart_svc")],
+                                      then_raise=RuntimeError("进程在下一步前挂了")),
+                     store)
         gw.handle({"goal": "x", "principal": P})
         ctx_id = list_resumable(store)[0]["ctx_id"]
         ctx = load_checkpoint(store, ctx_id)

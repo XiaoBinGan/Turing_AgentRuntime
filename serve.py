@@ -4046,7 +4046,14 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
                          "detail": f"ctx_id={ctx_id} 不存在、已过期或无权访问"},
                 status_code=404)
         # 载入了但没在等确认 → 409：客户端调错了端点，不是资源缺失。
-        if (not result.ok and result.error.startswith("resume_needs_decision")):
+        # 两个来源：
+        #   resume_needs_decision —— 挂着但没表态（没给 decision）
+        #   resume_not_pending    —— 根本没挂（已 DONE / 已中止），拿 decision 来批
+        # 后者早先不存在：`loop.run()` 会**重跑整个回合**并返回 200，对已完成的
+        # T2 写操作就是重复副作用。
+        if (not result.ok
+                and (result.error.startswith("resume_needs_decision")
+                     or result.error.startswith("resume_not_pending"))):
             _observe_http(metrics, "/v1/turns/resume", 409)
             return JSONResponse(
                 content={"error": "not_awaiting_confirmation", "status": 409,

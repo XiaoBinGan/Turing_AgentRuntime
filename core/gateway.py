@@ -239,6 +239,8 @@ class _Prepared:
     #: `None` = 调用方没表态。此时**不续跑**，直接拒绝：
     #: 没表态不等于同意。
     decision: bool | None = None
+    #: 载入的 Context 当前 phase 的文本形式（拒绝/409 时要如实回报，例如 DONE）。
+    phase_text: str = ""
     #: 人类给的理由。拒绝时最关键：模型靠它换方案，而不是盲目重试同一个动作。
     reason: str = ""
 
@@ -323,6 +325,26 @@ class DispatcherCapabilityError(RuntimeError):
         super().__init__(f"{message}；{detail}" if detail else message)
         self.detail = detail
         self.vertex = dict(vertex or {})
+
+
+def _keep_checkpoint_for(phase: Any, partial: bool) -> bool:
+    """这个终态还要不要留落盘点（与 `core/store.py::_should_keep_checkpoint` 同语义）。
+
+    `core/` 内部可以互相 import，但这个判断只依赖 Phase 与 partial 两个值，
+    复制一份比把 store 的私有函数提成公共 API 更省事 —— 两边都有测试盯着。
+
+    DONE / ABORTED → 删；其余（BUDGET / MAX_STEPS / DEADLINE / NO_PROGRESS /
+    FAILED 且 partial）→ 留，因为"追加大预算就能接着干"不该被 Store 层替调用方
+    决定放弃。
+    """
+    text = str(getattr(phase, "value", phase) or "")
+    if text in (Phase.DONE.value, Phase.ABORTED.value):
+        return False
+    return bool(partial) or text == Phase.FAILED.value
+
+
+def _as_phase(value: Any) -> Any:
+    return value
 
 
 class Gateway:
@@ -608,7 +630,7 @@ class Gateway:
         # 进度侧通道：接入层（serve 的流式端点）塞进来，子 Agent 往里 emit。
         # 不进 Context（那是状态，这是事件），所以单独挂 ExecCtx。
         e.progress = request.get("_progress")                # ⑥
-        ctx, ctx_id, resumed, suspended = self._resolve_context(   # ⑦
+        ctx, ctx_id, resumed, suspended, phase_now = self._resolve_context(   # ⑦
             shape, principal, e)
         # **副作用落盘**：非只读工具成功之后立刻存一份，崩溃了才知道
         # "哪一步已经真做了"。没有 store 就不装（`None` = Loop 跳过）。
@@ -646,6 +668,7 @@ class Gateway:
         return _Prepared(goal=goal, principal=principal, tenant_ctx=tenant_ctx,
                          e=e, ctx=ctx, ctx_id=ctx_id, quota=quota,
                          resumed=resumed, suspended=suspended,
+                         phase_text=phase_now,
                          decision=decision,
                          reason=str(request.get("reason") or "")[:2000])
 
@@ -1023,7 +1046,7 @@ class Gateway:
         if not ctx_id:
             ctx = self._new_context(shape["goal"], principal, e)
             self._notify_context(ctx, e)
-            return ctx, f"ctx_{uuid.uuid4().hex[:12]}", False, False
+            return ctx, f"ctx_{uuid.uuid4().hex[:12]}", False, False, ""
 
         if self.store is None:
             raise _Reject("resume_failed",
@@ -1055,9 +1078,9 @@ class Gateway:
         if isinstance(stored_task, str) and stored_task.strip():
             e.task_id = stored_task          # task_id 跟着任务走，不重新生成
 
-        suspended = _phase_text(getattr(ctx, "get", lambda *a, **k: None)("phase")) \
-            == Phase.WAITING_USER.value
-        return ctx, ctx_id, True, suspended
+        phase_now = _phase_text(getattr(ctx, "get", lambda *a, **k: None)("phase"))
+        suspended = phase_now == Phase.WAITING_USER.value
+        return ctx, ctx_id, True, suspended, phase_now
 
     def _notify_context(self, ctx: Any, e: ExecCtx) -> None:
         """通知观察者「Context 就绪了」。**fail-open**：观察者坏了不影响回合。"""
@@ -1194,6 +1217,23 @@ class Gateway:
                 else:
                     reason = prepared.reason or "gateway: 人类拒绝"
                 result = run(prepared.ctx, prepared.e, prepared.decision, reason)
+            elif prepared.resumed and prepared.decision is not None:
+                # **拿着 decision 去续跑一个不在挂起的 ctx = 客户端调错端点。**
+                # 早先这里落到下面的 `loop.run()`：直接把整个回合重跑一遍，
+                # 返回 200 —— 对已 DONE 的 ctx 再批一次就是"再执行一次"，
+                # 而审批制的意义正是"批一次执行一次"。
+                #
+                # 不带 decision 的续跑（Python API `resume_from_store`）仍然走
+                # `loop.run()`：那是崩溃恢复，语义正确，不能一刀切掉。
+                turn.ok = False
+                turn.error = (
+                    "resume_not_pending: ctx_id 指向的回合不在 WAITING_USER"
+                    f"（phase={prepared.phase_text}），没有等待确认的动作可批；"
+                    "已完成的回合不会被重跑")
+                turn.phase = prepared.phase_text
+                turn.term_reason = "NOT_PENDING"
+                turn.vertex["budget"] = self._budget_of(prepared.ctx, prepared.e)
+                return self._finalize(turn, t0)
             else:
                 result = run(prepared.goal, prepared.ctx, prepared.e)
         except Exception as exc:
@@ -1368,6 +1408,23 @@ class Gateway:
                     turn.text = ""
                     turn.error = err
                     turn.vertex["checkpoint_error"] = err
+            elif not _keep_checkpoint_for(turn.phase, getattr(turn, "partial", False)):
+                # **跑完了就把落盘点删掉。**
+                # 副作用落盘的时点在"非只读工具成功之后"，那一刻 phase 还是
+                # `EXECUTING`；如果回合随后正常结束，这份**中途**快照就成了磁盘上
+                # 唯一的记录 —— 内容是 EXECUTING，且没人删。后果有两个：
+                #   1. `list_pending()` 把一个已完成的回合报成"待续跑"；
+                #   2. 拿它 resume 时 `phase != WAITING_USER`，Gateway 会走
+                #      `loop.run()` **重跑整个回合**（`resume_from_store` 里那行
+                #      "EXECUTING 的残留会被重跑" 在 HTTP 面上同样成立）——
+                #      若那一轮调过 T2 写工具，就是重复副作用。
+                try:
+                    self.store.delete(prepared.ctx_id)
+                except Exception as exc:                       # noqa: BLE001
+                    # 删不掉不该判回合失败（业务已经成功），但必须留痕：
+                    # 否则"残留 → 重跑 → 重复副作用"这条链又变成无声的。
+                    turn.vertex["checkpoint_cleanup_error"] = (
+                        f"{type(exc).__name__}: {exc}")
         return self._finalize_result(turn, t0)
 
     def _make_side_effect_checkpoint(self, ctx_id: str) -> Any:
