@@ -828,11 +828,12 @@ A 写的轮次 B 读不到。`RedisStore` 早已实现却没有接进这个分�
   量级**仍未测 —— 12 小时排除不了"天级"漂移（连接池老化、时间戳溢出、
   日志轮转边界都不在这个窗口里）。
   <!-- checked: 2026-11-29 -->
-- **请求级 cache 字段（本地 vLLM）**：字段存在且开关生效（源码 + 启动日志双证，
-  §5.2b），但 **27B 那个 Mamba 混合模型的 prefix cache 命中率实测恒 0**
-  （queries 2,472 / hits 0），命中为 0 时 vLLM 仍写 `null`。要看到非 null
-  需要一个**标准 attention 的文本生成模型**，本地没有、HF 不可达下不了。
-  云端网关那组本来就报（`prompt_cache_hit_tokens`），adapter 已支持（8 条测试）。
+- **真实上游的非零缓存命中（观测，不是能力）**：解析与计价已验（§5.1/§5.2 的
+  四种形态 8 条用例 + `billable()` 逐笔核对）；vLLM 的字段受
+  `enable_prompt_tokens_details` 控制也已由源码与启动日志双证（§5.2b）。
+  缺的是**一次真实命中**：云端那轮 0%（prompt 每次不同），27B 那轮
+  queries 2,472 / hits 0（Mamba 混合模型 prefix cache 恒不命中，命中为 0 时
+  vLLM 仍写 `null`）。换标准 attention 文本模型或一次固定 prefix 的云端调用即可关。
   <!-- checked: 2026-11-30 -->
 
 ---

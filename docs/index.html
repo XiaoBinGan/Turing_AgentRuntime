@@ -328,6 +328,7 @@ footer a{color:var(--fg2)}
             <tr><td>sqlite 写入争用</td><td><span class="tag ok">多进程 3.07×，零失败</span></td></tr>
             <tr><td>跨机 RTT 封顶</td><td><span class="tag ok">28ms 链路 → 3,260 RPS（服务端 CPU 仅 271%）</span></td></tr>
             <tr><td>缓存计价（累计值）</td><td><span class="tag ok">vLLM /metrics 兜底，省 87.7%</span></td></tr>
+            <tr><td>缓存命中字段解析</td><td><span class="tag ok">四种上游形态，8 条用例；折价数学逐笔核对</span></td></tr>
           </tbody>
         </table>
       </div>
@@ -335,7 +336,7 @@ footer a{color:var(--fg2)}
         <h3>未验证</h3>
         <table style="margin-top:12px">
           <tbody>
-            <tr><td>请求级 cache 字段（本地 vLLM）</td><td><span class="tag part">开关已验；27B 是 Mamba 混合，prefix cache 命中率恒 0，需标准 attention 模型复测</span></td></tr>
+            <tr><td>真实上游的非零缓存命中</td><td><span class="tag part">从未观测到（云端那轮命中 0%；27B 是 Mamba 混合，queries 2,472 / hits 0）</span></td></tr>
             <tr><td>长稳 24 小时</td><td><span class="tag part">12 小时已跑满；24 小时量级没跑</span></td></tr>
           </tbody>
         </table>
