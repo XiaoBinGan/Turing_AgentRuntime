@@ -467,7 +467,10 @@ class TestResume(unittest.TestCase):
         gw = Gateway(lambda g, tc: loop, governance=Governance(), store=store)
         res = gw.handle(request(ctx_id="ctx_abc123"))
         self.assertTrue(res.ok, res.error)
-        self.assertEqual(store.loaded, ["ctx_abc123"])
+        # 读两次：一次探墓碑（`load_tombstone_phase`），一次载入 Context。
+        # 断言"读的是同一个 ctx_id"而不是"只读了一次" —— 次数是实现细节。
+        self.assertEqual(set(store.loaded), {"ctx_abc123"})
+        self.assertGreaterEqual(len(store.loaded), 1)
         self.assertTrue(res.vertex["resumed"])
         # task_id 跟着任务走，不重新生成
         self.assertEqual(res.task_id, "task_resumed")
@@ -589,11 +592,22 @@ class TestResume(unittest.TestCase):
         self.assertEqual(res.text, "")
 
     def test_33_done_phase_writes_no_checkpoint(self) -> None:
+        """DONE 不写**可续跑的**检查点，只留一块墓碑。
+
+        墓碑的作用是让"已完成"和"不存在"可区分：前者 409 让客户端停手，
+        后者 404 让它去查 id。所以这里断言的不是"什么都没写"，
+        而是"写的东西不可续跑"。
+        """
+        from core.store import is_tombstone
+
         store = FakeStore()
         gw = Gateway(lambda g, tc: FakeLoop(), governance=Governance(), store=store)
         res = gw.handle(request())
         self.assertTrue(res.ok, res.error)
-        self.assertEqual(store.saved, [])
+        self.assertEqual(len(store.saved), 1, "应当只留一块墓碑")
+        payload = store.payloads[store.saved[0]]
+        self.assertTrue(is_tombstone(payload), "写下去的不是墓碑")
+        self.assertEqual(json.loads(payload)["data"]["phase"], "DONE")
 
 
 # ══════════════════════════════════════════════════════════════

@@ -48,6 +48,7 @@
 from __future__ import annotations
 
 import json
+import time
 import os
 import re
 import uuid
@@ -156,6 +157,19 @@ _RE_CTX_ID = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
 # ══════════════════════════════════════════════════════════════
 class StoreError(Exception):
     """Store 层失败的基类（磁盘/信封/找不到）。"""
+
+
+class ContextFinished(StoreError):
+    """ctx 已经跑完（墓碑仍在）。**不能重跑**：那是重复副作用。
+
+    与 `ContextNotFound` 的区别就是"已完成"和"不存在"的区别 —— 客户端
+    对前者该停止重试，对后者该查 id。
+    """
+
+    def __init__(self, ctx_id: str, phase: str = "") -> None:
+        self.ctx_id = ctx_id
+        self.phase = phase or "DONE"
+        super().__init__(f"ctx_id={ctx_id!r} 已终态（phase={self.phase}），不可续跑")
 
 
 class ContextNotFound(StoreError):
@@ -560,6 +574,86 @@ def save_checkpoint(ctx: ContextHandle, store: Any, ctx_id: str, *,
     return ctx_id
 
 
+#: 终态。落盘能不能续跑，全看 phase 在不在这两个里。
+TERMINAL_PHASES: tuple[str, ...] = ("DONE", "ABORTED")
+
+#: 墓碑信封的标记键。**不塞进 payload**：payload 是 Context 的原样序列化，
+#: 加字段会让"重放等价"这条性质多一个例外；信封自己标一下更干净。
+_TOMBSTONE_KEY = "terminal"
+
+
+def save_tombstone(store: Any, ctx_id: str, *, phase: str,
+                   task_id: str = "", tenant: str = "") -> str:
+    """给跑完的回合留一块**墓碑**：它存在、已终态、不可续跑。
+
+    为什么不留完整快照：DONE 的 Context 没人该再读（续跑它等于重跑），
+    完整快照只会把磁盘和内存撑起来 —— 之前那条 0.5KB/回合的泄漏就是这么来的。
+    墓碑只回答一个问题：**这个 ctx_id 是"已完成"还是"不存在"**。
+    前者客户端该停止重试，后者该去查 id —— 两者的处理完全不同。
+
+    为什么不留也不删干净：删掉之后 `resume` 只能回 404「不存在」，
+    而客户端拿 404 会以为 id 写错了，重试或改 id，而不是停止。
+    """
+    validate_ctx_id(ctx_id)
+    payload = json.dumps({
+        "schema_version": 1,
+        "data": {"phase": str(phase), "task_id": str(task_id),
+                 "principal": {"tenant": str(tenant)} if tenant else {}},
+        "patch_log": [],
+        _TOMBSTONE_KEY: True,
+    }, ensure_ascii=False)
+    store.save(ctx_id, payload)
+    return ctx_id
+
+
+def is_tombstone(payload: Any) -> bool:
+    """信封里标了 `terminal` 的就是墓碑（不看 phase，避免 phase 写错就漏判）。"""
+    try:
+        doc = json.loads(payload) if isinstance(payload, str) else payload
+    except (TypeError, ValueError):
+        return False
+    return isinstance(doc, dict) and bool(doc.get(_TOMBSTONE_KEY))
+
+
+def load_tombstone_phase(store: Any, ctx_id: str) -> str | None:
+    """墓碑的 phase（DONE / ABORTED）；不是墓碑或不存在返回 None。"""
+    try:
+        raw = store.load(ctx_id)
+    except Exception:                   # noqa: BLE001 —— 读不到就当没有
+        return None
+    if raw is None or not is_tombstone(raw):
+        return None
+    try:
+        return str((json.loads(raw).get("data") or {}).get("phase") or "") or None
+    except (TypeError, ValueError):
+        return None
+
+
+def prune_tombstones(store: Any, *, older_than_s: float = 0.0,
+                     now_ms: float | None = None) -> int:
+    """清掉过期的墓碑（默认清全部）。返回删除条数。
+
+    墓碑不是免费的：每个几百字节，长期运行会攒成目录里几千个文件。
+    运维按保留期调用它（例如保留 7 天），比"永不过期"更可控。
+    """
+    now = now_ms if now_ms is not None else time.time() * 1000.0
+    removed = 0
+    for ctx_id in list(store.list_pending()):
+        try:
+            raw = store.load(ctx_id)
+        except Exception:               # noqa: BLE001
+            continue
+        if raw is None or not is_tombstone(raw):
+            continue
+        if older_than_s > 0:
+            saved = _saved_at_of(store, ctx_id) or 0.0
+            if (now - float(saved)) < older_than_s * 1000.0:
+                continue
+        if store.delete(ctx_id):
+            removed += 1
+    return removed
+
+
 def _mark_checkpoint(ctx: ContextHandle, ctx_id: str, reason: str) -> None:
     """在 history 留一条 checkpoint 标记（审计用）。
 
@@ -647,6 +741,11 @@ def list_resumable(store: Any) -> list[dict]:
     """
     items: list[dict] = []
     for ctx_id in store.list_pending():
+        try:
+            if is_tombstone(store.load(ctx_id)):
+                continue          # 终态墓碑：存在但不可续跑，别混进"待处理"
+        except Exception:         # noqa: BLE001 —— 读不到就按普通条目走
+            pass
         saved_at = _saved_at_of(store, ctx_id)
         try:
             ctx = load_checkpoint(store, ctx_id)
@@ -679,6 +778,10 @@ def resume_from_store(loop: Any, store: Any, ctx_id: str, e: Any,
 
     返回 `Result`。找不到续跑点时抛 `ContextNotFound`（明确、可分辨）。
     """
+    phase_tomb = load_tombstone_phase(store, ctx_id)
+    if phase_tomb is not None:
+        raise ContextFinished(ctx_id, phase_tomb)
+
     ctx = load_checkpoint(store, ctx_id)
     phase = _phase_of(ctx)
 

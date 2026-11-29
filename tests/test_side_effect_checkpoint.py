@@ -114,7 +114,9 @@ class TestSideEffectCheckpoints(unittest.TestCase):
             call("deploy", {"n": 3}),
         ]), store)
         gw.handle({"goal": "x", "principal": P})
-        self.assertEqual(store.saves, 3, f"应落 3 次，实际 {store.saves}")
+        # 3 次副作用快照 + 1 块终态墓碑（回合结束时写）。墓碑不可续跑，
+        # 所以 `list_resumable()` 仍然是空。
+        self.assertEqual(store.saves, 4, f"应落 3 次快照 + 1 块墓碑，实际 {store.saves}")
         self.assertEqual(list_resumable(store), [],
                          "回合已结束：中途快照不该残留（否则会被当成待续跑）")
 

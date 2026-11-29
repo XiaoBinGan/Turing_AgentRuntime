@@ -26,7 +26,8 @@ from fastapi.testclient import TestClient
 
 import core.loop as loop_mod
 import serve
-from contracts import Budget, LLMResponse, NormalizedToolCall, Usage
+from contracts import (Budget, ExecCtx, LLMResponse, NormalizedToolCall,
+                       Principal, Usage)
 from core.context import ContextHandle
 from core.store import save_checkpoint
 
@@ -114,9 +115,17 @@ class TestDoneDeletesCheckpoint(_Base):
         body = r.json()
         self.assertEqual(body["phase"], "DONE")
         self.assertEqual(self._marker_len(), 1, "工具没执行")
-        self.assertEqual(self._checkpoints(), [],
-                         "DONE 之后仍残留 checkpoint —— 拿它 resume 会重跑")
-        self.assertEqual(self.gw.store.list_pending(), [])
+        left = self._checkpoints()
+        self.assertEqual(len(left), 1, "DONE 之后应留一块墓碑（不是完整快照）")
+        self.assertLess(left[0].stat().st_size, 1024, f"墓碑不该是完整快照：{left[0]}")
+        doc = json.loads(left[0].read_text())
+        inner = json.loads(doc["payload"])
+        self.assertTrue(inner.get("terminal"), "墓碑必须有 terminal 标记")
+        self.assertEqual(inner["data"]["phase"], "DONE")
+        self.assertEqual(inner.get("patch_log"), [])
+        from core.store import list_resumable
+        self.assertEqual(list_resumable(self.gw.store), [],
+                         "墓碑不能出现在待续跑清单里")
 
     def test_pending_checkpoint_survives_while_suspended(self) -> None:
         """反向：挂着的时候必须留（否则审批完没得续）。"""
@@ -139,9 +148,42 @@ class TestDoneDeletesCheckpoint(_Base):
         self.assertEqual(self._marker_len(), 0, "挂起期间不该执行")
 
 
+class TestResumeFromStoreRefusesTombstone(_Base):
+    def test_python_api_does_not_rerun_finished_ctx(self) -> None:
+        """`resume_from_store` 对墓碑必须抛 `ContextFinished`，不能 `loop.run`。
+
+        这是 HTTP 之外的第二条入口：崩溃恢复脚本会直接调它。早先它对
+        非挂起的 ctx 一律 `loop.run(goal, ctx, e)` —— 对墓碑就是重跑。
+        """
+        from core.store import ContextFinished, resume_from_store
+
+        body = self.client.post("/v1/turns",
+                                json={"goal": "跑一条命令",
+                                      "principal": PRINCIPAL}).json()
+        ctx_id = body["vertex"]["ctx_id"]
+        self.llm.i = 0
+        e = ExecCtx(principal=Principal(**{**PRINCIPAL, "scopes": frozenset(PRINCIPAL["scopes"])}))
+        with self.assertRaises(ContextFinished) as caught:
+            resume_from_store(self.gw.loop_factory("x", None), self.gw.store, ctx_id, e)
+        self.assertEqual(caught.exception.phase, "DONE")
+        self.assertEqual(self._marker_len(), 1, "Python 入口把已完成的回合重跑了")
+
+    def test_tombstones_are_prunable(self) -> None:
+        """墓碑要能按保留期清掉，否则目录里会攒成几千个文件。"""
+        from core.store import prune_tombstones
+        self.client.post("/v1/turns", json={"goal": "跑一条命令", "principal": PRINCIPAL})
+        self.assertEqual(len(self._checkpoints()), 1)
+        self.assertEqual(prune_tombstones(self.gw.store), 1)
+        self.assertEqual(self._checkpoints(), [])
+
+
 class TestResumeOnFinishedCtx(_Base):
-    def test_resume_done_ctx_is_404_and_does_not_rerun(self) -> None:
-        """DONE 之后那份落盘已删 → 再 resume 只能是 404，且不许重跑。"""
+    def test_resume_done_ctx_is_409_and_does_not_rerun(self) -> None:
+        """DONE 之后留墓碑 → 再 resume 必须是 **409**（已完成），且不许重跑。
+
+        404 会让客户端以为 id 写错了，去重试或改 id；409 才让它停手。
+        这正是"已完成"与"不存在"必须分开的原因。
+        """
         body = self.client.post("/v1/turns",
                                 json={"goal": "跑一条命令",
                                       "principal": PRINCIPAL}).json()
@@ -151,7 +193,8 @@ class TestResumeOnFinishedCtx(_Base):
         self.llm.i = 0            # 若真被重跑，工具会再写一次
         r = self.client.post(f"/v1/turns/{ctx_id}/resume",
                              json={"decision": True, "principal": PRINCIPAL})
-        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["error"], "not_awaiting_confirmation")
         self.assertEqual(self._marker_len(), 1, "已完成的回合被重跑了")
 
     def test_stale_executing_checkpoint_is_409(self) -> None:

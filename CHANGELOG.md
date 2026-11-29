@@ -313,12 +313,21 @@ which is the exact thing the approval gate exists to prevent. `serve.py`'s
 docstring had promised 409 here since the endpoint was written; the branch did
 not exist.
 
-Fixes: `_finalize` deletes the checkpoint when the turn ends in `DONE` /
-`ABORTED` (budget/step/partial outcomes keep it — resuming those is legitimate),
-and a resume carrying a `decision` against a non-suspended context is rejected
-as `resume_not_pending` → 409, with `phase` reported honestly. The
-crash-recovery path is untouched: `resume_from_store` without a decision still
-runs, because a crashed turn is genuinely unfinished.
+Fixes: `_finalize` replaces the checkpoint with a **tombstone** when the turn
+ends in `DONE` / `ABORTED` (budget/step/partial outcomes keep the full
+checkpoint — resuming those is legitimate). A tombstone is 264 bytes: `phase`,
+`task_id`, and a `terminal: true` marker, no patch log. It exists so the two
+outcomes stay distinguishable — "finished" must answer 409 and tell the client
+to stop, "never existed" must answer 404 and tell it to check the id. Deleting
+the record outright would collapse both into 404. `prune_tombstones()` removes
+them by retention period, and `list_resumable()` skips them.
+
+A resume carrying a `decision` against a non-suspended context is rejected as
+`resume_not_pending` → 409, with `phase` reported honestly; the tombstone is
+detected *before* `load_checkpoint`, which would otherwise fail on a payload
+that has no patch log and report 404. `resume_from_store()` raises
+`ContextFinished` for the same reason — the crash-recovery path still runs for
+genuinely unfinished turns.
 
 Four cases in `tests/test_checkpoint_lifecycle.py` pin it: no checkpoint after
 DONE, checkpoint survives while suspended, resume-after-DONE is 404 with no

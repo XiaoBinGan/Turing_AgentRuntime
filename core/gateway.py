@@ -1051,6 +1051,21 @@ class Gateway:
         if self.store is None:
             raise _Reject("resume_failed",
                           f"给了 ctx_id={ctx_id!r} 但没有配置 store（fail-closed）")
+        # **先看墓碑**：跑完的回合在 store 里留的是一个终态信封，不是可续跑的
+        # Context（没有 patch_log/budget，`load_checkpoint` 会拒）。要区分
+        # "已完成"（客户端该停止重试）与"不存在"（该查 id），必须在这里分流，
+        # 否则墓碑会被当成"加载失败"→ 404，客户端拿到的信号正好相反。
+        try:
+            from core.store import load_tombstone_phase
+            finished_phase = load_tombstone_phase(self.store, ctx_id)
+        except Exception:                 # noqa: BLE001 - 识别失败按普通路径走
+            finished_phase = None
+        if finished_phase is not None:
+            raise _Reject(
+                "resume_not_pending",
+                f"ctx_id={ctx_id!r} 已终态（phase={finished_phase}），"
+                f"没有等待确认的动作可批；已完成的回合不会被重跑")
+
         loader = self._loader()
         try:
             # budget 传 None：续跑沿用**落盘时的预算**，请求里新给的 budget 不能
@@ -1217,7 +1232,8 @@ class Gateway:
                 else:
                     reason = prepared.reason or "gateway: 人类拒绝"
                 result = run(prepared.ctx, prepared.e, prepared.decision, reason)
-            elif prepared.resumed and prepared.decision is not None:
+            elif prepared.resumed and (prepared.decision is not None
+                                       or prepared.phase_text in ("DONE", "ABORTED")):
                 # **拿着 decision 去续跑一个不在挂起的 ctx = 客户端调错端点。**
                 # 早先这里落到下面的 `loop.run()`：直接把整个回合重跑一遍，
                 # 返回 200 —— 对已 DONE 的 ctx 再批一次就是"再执行一次"，
@@ -1229,7 +1245,7 @@ class Gateway:
                 turn.error = (
                     "resume_not_pending: ctx_id 指向的回合不在 WAITING_USER"
                     f"（phase={prepared.phase_text}），没有等待确认的动作可批；"
-                    "已完成的回合不会被重跑")
+                    "已完成的回合不会被重跑（墓碑保留，用来区分'已完成'与'不存在'）")
                 turn.phase = prepared.phase_text
                 turn.term_reason = "NOT_PENDING"
                 turn.vertex["budget"] = self._budget_of(prepared.ctx, prepared.e)
@@ -1409,7 +1425,7 @@ class Gateway:
                     turn.error = err
                     turn.vertex["checkpoint_error"] = err
             elif not _keep_checkpoint_for(turn.phase, getattr(turn, "partial", False)):
-                # **跑完了就把落盘点删掉。**
+                # **跑完了就把落盘点换成墓碑。**
                 # 副作用落盘的时点在"非只读工具成功之后"，那一刻 phase 还是
                 # `EXECUTING`；如果回合随后正常结束，这份**中途**快照就成了磁盘上
                 # 唯一的记录 —— 内容是 EXECUTING，且没人删。后果有两个：
@@ -1419,7 +1435,11 @@ class Gateway:
                 #      "EXECUTING 的残留会被重跑" 在 HTTP 面上同样成立）——
                 #      若那一轮调过 T2 写工具，就是重复副作用。
                 try:
-                    self.store.delete(prepared.ctx_id)
+                    from core.store import save_tombstone
+                    save_tombstone(
+                        self.store, prepared.ctx_id, phase=turn.phase,
+                        task_id=str(getattr(prepared.e, "task_id", "") or ""),
+                        tenant=str(getattr(prepared.principal, "tenant", "") or ""))
                 except Exception as exc:                       # noqa: BLE001
                     # 删不掉不该判回合失败（业务已经成功），但必须留痕：
                     # 否则"残留 → 重跑 → 重复副作用"这条链又变成无声的。
