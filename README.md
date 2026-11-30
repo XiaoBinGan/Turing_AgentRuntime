@@ -27,7 +27,7 @@ memory, RAG, context management, sandboxing, multi-agent, evaluation,
 performance, enterprise architecture, system design, and runtime internals.
 
 Every chapter asks "how would you actually build this". This repository is the
-answer that survived contact with a test suite: **168 modules, 76k lines, 2390
+answer that survived contact with a test suite: **170 modules, 76k lines, 2394
 tests, 11 end-to-end scenarios**, all green and stable across repeated runs.
 
 The central design bet: **the runtime owns the shape, the application owns the
@@ -179,18 +179,20 @@ the MCP SDK).
 Run the full verification:
 
 ```bash
-./verify.sh                    # 8 gates: compile, tests, contracts, docs-facts, config-defaults, open-items, scenarios, HTTP
-VERIFY_CLUSTER=1 VERIFY_LANGFUSE=1 ./verify.sh    # 8 gates + 2 optional (cluster, langfuse), needs live services
+./verify.sh                    # 9 gates: compile, tests, contracts, docs-facts, config-defaults, open-items, env-docs, scenarios, HTTP
+VERIFY_CLUSTER=1 VERIFY_LANGFUSE=1 ./verify.sh    # 9 gates + 2 optional (cluster, langfuse), needs live services
 ```
 
 Start the HTTP service:
 
 ```bash
 AGENT_RUNTIME_ALLOW_ANONYMOUS=1 .venv/bin/python serve.py
-curl -X POST localhost:8000/v1/turns \
+curl -sS -X POST localhost:8000/v1/turns \
+  -H 'content-type: application/json' \
   -d '{"goal":"api p99 is 3s, find the root cause",
        "principal":{"user_id":"u","tenant":"acme","roles":["sre"],
                     "scopes":["runtime:run","tool.read"]}}'
+# 少了 -H 'content-type: application/json' 会拿到 422：FastAPI 把 body 当表单解析
 ```
 
 ---
@@ -199,7 +201,7 @@ curl -X POST localhost:8000/v1/turns \
 
 Verified by the suite:
 
-- 2390 unit and integration tests, stable across repeated full runs
+- 2394 unit and integration tests, stable across repeated full runs
 - 11 end-to-end scenarios, 80 assertions
 - Concurrency: 100 threads against one gateway, 8 threads x 5 turns, 60 mixed
   workflow requests, zero exceptions
@@ -277,7 +279,7 @@ safe to adopt.
 多 Agent、评测、性能、企业级架构、系统设计、运行时源码。
 
 每一章都在问「这东西真建起来长什么样」。这个仓库就是那份答案，而且它经过了
-测试套件的检验：**158 个模块、7.6 万行、2390 个用例、11 个端到端场景**，
+测试套件的检验：**158 个模块、7.6 万行、2394 个用例、11 个端到端场景**，
 全绿，且重复跑稳定。
 
 核心设计赌注：**运行时拥有形状，应用拥有内容**。具体地：
@@ -363,16 +365,31 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-core.txt
 `requirements.txt` 装的是可选集成（FastAPI、tiktoken、prometheus_client、
 jsonschema、redis、qdrant、pymilvus、OpenTelemetry、MCP SDK）。
 
+启动 HTTP 服务（`serve.py` 默认**拒绝无凭据启动**，本地试跑要显式放行）：
+
+```bash
+AGENT_RUNTIME_ALLOW_ANONYMOUS=1 .venv/bin/python serve.py
+
+curl -sS -X POST localhost:8000/v1/turns \
+  -H 'content-type: application/json' \
+  -d '{"goal":"api p99 3 秒了，找根因",
+       "principal":{"user_id":"u","tenant":"acme","roles":["sre"],
+                    "scopes":["runtime:run","tool.read"]}}'
+# 少了 -H 'content-type: application/json' 会拿到 422
+```
+
+生产部署（鉴权、存储、多副本）见 [DEPLOY.md](docs/design/DEPLOY.md)。
+
 完整验收：
 
 ```bash
-./verify.sh                    # 8 道门禁：编译、测试、契约、文档事实、配置默认、开放项时效、场景、HTTP
-VERIFY_CLUSTER=1 VERIFY_LANGFUSE=1 ./verify.sh    # 9 道，需要真服务
+./verify.sh                    # 9 道门禁：编译、测试、契约、文档事实、配置默认、开放项时效、环境变量文档、场景、HTTP
+VERIFY_CLUSTER=1 VERIFY_LANGFUSE=1 ./verify.sh    # 8 道 + 2 个可选块（集群、langfuse），需要真服务
 ```
 
 ## 已验证与未验证
 
-**已验证**：2390 个用例重复跑稳定；11 个端到端场景 80 条断言；100 线程并发
+**已验证**：2394 个用例重复跑稳定；11 个端到端场景 80 条断言；100 线程并发
 零异常；900 回合内存增长 3KB；并发下限流精确（40 并发 limit 10 恰好 10 通过）；
 真模型 4-6 步收敛；真 Milvus 集群、真 Langfuse 投递、真 OTLP；优雅关闭顺序、
 检查点崩溃恢复、workflow 持久化。

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Turing Agent Runtime — 生产形态的 LLM Agent 运行时</title>
-<meta name="description" content="Turing Agent Runtime —— 一个生产形态的 LLM Agent 运行时：补丁协议上下文、有界控制循环、四资源面、两保障面。168 模块 / 7.6 万行 / 2390 用例全绿。">
+<meta name="description" content="Turing Agent Runtime —— 一个生产形态的 LLM Agent 运行时：补丁协议上下文、有界控制循环、四资源面、两保障面。170 模块 / 7.6 万行 / 2394 用例全绿。">
 <meta property="og:title" content="Turing Agent Runtime">
 <meta property="og:description" content="生产形态的 LLM Agent 运行时。运行时拥有形状，应用拥有内容。">
 <meta property="og:type" content="website">
@@ -162,9 +162,9 @@ footer a{color:var(--fg2)}
       <a class="btn" href="#start">快速开始</a>
     </div>
     <div class="stats">
-      <div class="stat"><div class="n">168</div><div class="l">模块</div></div>
+      <div class="stat"><div class="n">170</div><div class="l">模块</div></div>
       <div class="stat"><div class="n">76k</div><div class="l">行代码</div></div>
-      <div class="stat"><div class="n">2390</div><div class="l">测试用例</div></div>
+      <div class="stat"><div class="n">2394</div><div class="l">测试用例</div></div>
       <div class="stat"><div class="n">11</div><div class="l">端到端场景</div></div>
       <div class="stat"><div class="n">12h</div><div class="l">长稳 / 1480 万请求</div></div>
       <div class="stat"><div class="n">15</div><div class="l">冻结契约</div></div>
@@ -292,14 +292,14 @@ footer a{color:var(--fg2)}
     </p>
     <figure style="margin-bottom:32px">
       <img src="assets/verification-gates.png" alt="门禁：编译、测试、契约、文档事实、场景、HTTP" loading="lazy">
-      <figcaption><code>./verify.sh</code> 的八道门禁；设 <code>VERIFY_CLUSTER=1 VERIFY_LANGEFUSE=1</code> 时扩到十道</figcaption>
+      <figcaption><code>./verify.sh</code> 的九道门禁；设 <code>VERIFY_CLUSTER=1 VERIFY_LANGEFUSE=1</code> 时扩到十道</figcaption>
     </figure>
     <div class="grid g2">
       <div class="card">
         <h3>已验证</h3>
         <table style="margin-top:12px">
           <tbody>
-            <tr><td>单元 + 集成</td><td><span class="tag ok">2390 通过</span></td></tr>
+            <tr><td>单元 + 集成</td><td><span class="tag ok">2394 通过</span></td></tr>
             <tr><td>端到端场景</td><td><span class="tag ok">11 / 80 断言</span></td></tr>
             <tr><td>重复跑稳定性</td><td><span class="tag ok">连跑 5 次</span></td></tr>
             <tr><td>并发</td><td><span class="tag ok">100 线程零异常</span></td></tr>
@@ -394,7 +394,7 @@ python3 -m venv .venv &amp;&amp; .venv/bin/pip install -r requirements-core.txt
 <span class="c"># 审批流：T2 工具 → 挂起 → 三种结果</span>
 .venv/bin/python examples/quickstart/03_approval.py
 
-<span class="c"># 11 个端到端场景 + 八道门禁</span>
+<span class="c"># 11 个端到端场景 + 九道门禁</span>
 .venv/bin/python demo/run.py
 ./verify.sh</pre>
 

@@ -89,6 +89,19 @@ else
   grep -E "缺少|过期|不存在|找不到" /tmp/open-items.log | head -5 | sed 's/^/     /'
 fi
 
+# ③e 环境变量文档覆盖（代码读的变量必须能在部署手册里查到）
+#
+# 为什么单独一道：serve.py 读了 79 个 `AGENT_RUNTIME_*`，漏掉的那一批里包括
+# `SANDBOX_ALLOW` / `SANDBOX_TIER`（沙箱白名单与风险档）和 `WORKFLOW_*`（容量）——
+# 运维看不到这些名字，只能读源码或猜。反向也查：文档写了但代码不读 = 死配置。
+printf '③e 环境变量文档 ... '
+if "$PY" scripts/check_env_docs.py >/tmp/env-docs.log 2>&1; then
+  echo "OK"
+else
+  echo "FAIL"; FAIL=1
+  grep -E "^-" /tmp/env-docs.log | head -8 | sed 's/^/     /'
+fi
+
 # ④ 端到端 demo
 if [ "$QUIET" != "-q" ]; then
   printf '④ 端到端场景 ... '

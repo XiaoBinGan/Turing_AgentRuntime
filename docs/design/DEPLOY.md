@@ -258,6 +258,25 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 | `AGENT_RUNTIME_BLACKBOARD=1` | 多 agent 共享状态 | 有 Redis → 分布式，否则进程内 | `blackboard_read` |
 | `AGENT_RUNTIME_TOMBSTONE_TTL_S=604800` | 终态墓碑保留 7 天后自动清理（默认关） | `AGENT_RUNTIME_TOMBSTONE_SWEEP_S`（默认 3600） | — |
 
+### 其余调优开关（都不改变默认行为）
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `AGENT_RUNTIME_PARALLEL_TOOLS` | `1` | 单轮内并行执行工具调用。真模型实测一轮会发 5-17 个独立读调用，串行是 p99 的主要来源 |
+| `AGENT_RUNTIME_MAX_PARALLEL_TOOLS` | `4` | 上面那个并行度的上限 |
+| `AGENT_RUNTIME_SANDBOX_ALLOW` | 内置白名单 | `sandbox_run` 允许的命令，逗号分隔（如 `git,grep,ls`）。不给就用 `DEFAULT_ALLOWED_COMMANDS` |
+| `AGENT_RUNTIME_SANDBOX_TIER` | `2` | `sandbox_run` 的风险档。**默认 T2 = 要人工审批**；改成 `1` 只用于测试（免审批） |
+| `AGENT_RUNTIME_BLACKBOARD_PREFIX` | `bb:` | 分布式黑板的 KV 前缀（多实例共用一台 Redis 时隔离用） |
+| `AGENT_RUNTIME_WORKFLOW_MAX` | 内置上限 | `/v1/workflows` 同时跟踪的条数 |
+| `AGENT_RUNTIME_WORKFLOW_WORKERS` | 内置上限 | workflow 后台执行线程数 |
+| `AGENT_RUNTIME_WORKFLOW_STREAM_MS` | `200` | `/v1/workflows/{id}/stream` 的轮询间隔（毫秒，限制 20-5000）。延迟上限就是这个值 |
+| `AGENT_RUNTIME_PROGRESS_QUEUE` | `1024` | 进度侧通道的队列深度（满了丢事件，不阻塞回合） |
+| `AGENT_RUNTIME_VECTOR_BASE_URL` | 空 | 语义召回 / 向量后端的 endpoint（与 `EMBEDDING_BASE_URL` 同义，前者优先） |
+| `AGENT_RUNTIME_VECTOR_MODEL` | 空 | 同上，模型名 |
+| `AGENT_RUNTIME_EMBEDDING_MODEL` | 空 | 语义召回的 embedding 模型名 |
+| `AGENT_RUNTIME_EMBEDDING_DIM` | `0`（按模型推断） | 强制指定向量维度；只在后端自报维度不可信时才需要 |
+| `AGENT_RUNTIME_EMBEDDING_API_KEY` | 空 | 语义召回网关的鉴权（不需要就别设） |
+
 **为什么默认关**：每一项都改变运行时语义。
 
 - `SEMANTIC` 让记忆召回依赖外部网关（挂了会降级回 bigram）
