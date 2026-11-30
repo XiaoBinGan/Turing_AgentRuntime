@@ -27,7 +27,7 @@ memory, RAG, context management, sandboxing, multi-agent, evaluation,
 performance, enterprise architecture, system design, and runtime internals.
 
 Every chapter asks "how would you actually build this". This repository is the
-answer that survived contact with a test suite: **172 modules, 76k lines, 2401
+answer that survived contact with a test suite: **173 modules, 76k lines, 2401
 tests, 11 end-to-end scenarios**, all green and stable across repeated runs.
 
 The central design bet: **the runtime owns the shape, the application owns the
@@ -86,6 +86,10 @@ closed (no decision means no); quality fails open (a broken evaluator must not
 stop a turn).
 
 ![Architecture overview](docs/design/images/architecture.png)
+
+> 这张图由 `scripts/render_architecture.py` 直接画（白底黑字，无填充色）。改结构就改
+> 脚本里的 `_box(...)` 调用重跑 —— 不再依赖外部画图工具，也就不会有"截图对不上代码"，
+> 以及深色主题导出后反相发灰的问题。
 
 ![Request sequence](docs/design/images/request-sequence.png)
 
