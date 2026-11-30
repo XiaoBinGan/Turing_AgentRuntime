@@ -85,39 +85,7 @@ One mainline, four resource planes, two guarantee planes. Governance fails
 closed (no decision means no); quality fails open (a broken evaluator must not
 stop a turn).
 
-```mermaid
-flowchart TB
-    subgraph mainline["主线（五段，实线 = 必装）"]
-        direction TB
-        A["① 接入 serve.py<br/>鉴权 · 限流 · 配额 · 请求体上限 · /v1/turns · SSE"]
-        B["② 编排 Gateway<br/>tenant 校验 · ctx 续跑判定 · 审计落盘<br/>判不出来就是拒绝（fail-closed）"]
-        C["③ 状态 Context（补丁协议）<br/>apply(Patch(op, path, by, value)) · OWNER_TABLE 判权限<br/>patch log = 轨迹 = 重放源 = 预写日志"]
-        D["④ 循环 Loop（有界）<br/>预算 / 步数 / 截止 / 无进展：四类收口<br/>ExecCtx 携带 principal · budget · deadline · trace"]
-        E["⑤ 执行 Dispatcher + LLM adapter<br/>工具表 · scope · 审批 · 幂等 · 脱敏 · 超时"]
-    end
-
-    subgraph planes["四个资源面（虚线 = 按需装配）"]
-        direction LR
-        P1["Tool Plane<br/>MCP 客户端 · 子进程沙箱"]
-        P2["Memory Plane<br/>Extractor 抽取 · 语义召回"]
-        P3["Knowledge Plane<br/>BM25 + 向量 · 切分 · 版本线"]
-        P4["Workflow Plane<br/>DAG · saga · 子 agent"]
-    end
-
-    subgraph guards["两个保障面"]
-        direction LR
-        G1["治理面 Governance<br/>fail-closed：不通过就拒绝"]
-        G2["质量面 Quality<br/>fail-open：评测器坏了不拦回合"]
-    end
-
-    A --> B --> C --> D --> E
-    E -.-> P1
-    E -.-> P2
-    E -.-> P3
-    E -.-> P4
-    P1 -.-> G1
-    P2 -.-> G2
-```
+![Architecture overview](docs/assets/architecture.png)
 
 ![Request sequence](docs/design/images/request-sequence.png)
 
@@ -331,13 +299,7 @@ safe to adopt.
 一条主线、四个资源面、两个保障面。治理面 fail-closed（判不出来就是拒绝），
 质量面 fail-open（评测器坏了不能拦住回合）。
 
-```mermaid
-flowchart LR
-    A["接入 serve.py"] --> B["编排 Gateway"] --> C["状态 Context（补丁协议）"]
-    C --> D["循环 Loop（有界）"] --> E["执行 Dispatcher + LLM"]
-    E --> P["四个资源面<br/>Tool · Memory · Knowledge · Workflow"]
-    P --> G["两个保障面<br/>治理 fail-closed · 质量 fail-open"]
-```
+![架构全景](docs/assets/architecture.png)
 
 ![请求时序](docs/design/images/request-sequence.png)
 
