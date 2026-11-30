@@ -10,7 +10,8 @@
 > 以及 `plane/vector_backends.py`、`plane/splitters.py`、
 > `adapters/openai_compat.py`、`toolconfig.py`。本文与代码冲突时**以代码为准**。
 >
-> 覆盖范围：`AGENT_RUNTIME_*` 全部 37 个 + 向量/切分 12 个 + 模型后缀 8 个
+> 覆盖范围：`AGENT_RUNTIME_*` 全部 79 个（由 `scripts/check_env_docs.py` 守着，
+> 少写一个门禁就红）+ 向量/切分 12 个 + 模型后缀 8 个
 > + OTLP/Langfuse 若干 —— §2 的配置全表逐条给了「配错的后果」。
 
 ---
@@ -20,7 +21,7 @@
 ```bash
 cd agent-runtime
 
-# ① 建 venv 并装必需依赖（7 个包，约 20 个传递依赖）
+# ① 建 venv 并装依赖（requirements.txt 15 项，含 HTTP 服务与可选集成）
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
@@ -53,9 +54,9 @@ curl -s -X POST localhost:8000/v1/turns \
 ```
   检查项               结果    详情
   ────────────────────────────────────────────────────────────────
-  1 /healthz 存活      PASS  status=alive version=0.1.0 uptime=2.871s pid=71703 …
+  1 /healthz 存活      PASS  status=alive version=0.8.0 uptime=2.871s pid=71703 …
   2 /readyz 就绪       PASS  ready=true store=MemoryStore kv=in-memory vector=memory
-  3 /v1/info 自述      PASS  version=0.1.0 py=3.14.3 store=MemoryStore kv=in-memory …
+  3 /v1/info 自述      PASS  version=0.8.0 py=3.14.3 store=MemoryStore kv=in-memory …
   4 /v1/turns 一轮     PASS  latency_ms=0.69 phase=DONE steps=1 audit=aud_1f9c3c3b0074 …
   5 /v1/turns/stream   PASS  HTTP 200 8 条事件 seq 0..7 单调递增｜accepted,started,step,…
   6 /metrics 指标      PASS  含 agent_runtime_up，2455 字节 / 24 个样本行
@@ -768,7 +769,7 @@ spec:
   terminationGracePeriodSeconds: 40
   containers:
     - name: agent-runtime
-      image: agent-runtime:0.1.0
+      image: turing-agent-runtime:0.8.0
       command: [".venv/bin/python", "serve.py"]
       ports: [{name: http, containerPort: 8000}]
       envFrom:

@@ -15,7 +15,8 @@ README 告诉你这个框架**是什么**（Runtime 提供形状、应用提供�
 假设你已经 clone 下来，并且在仓库根目录：
 
 ```bash
-cd /Users/supre/Documents/tmp/agent-runtime
+git clone https://github.com/XiaoBinGan/Turing_AgentRuntime.git
+cd Turing_AgentRuntime
 python3 -m venv .venv && .venv/bin/pip install -r requirements-core.txt   # 空文件，但这条要跑
 
 .venv/bin/python examples/quickstart/01_minimal.py    # ① 不联网，0.15 秒，先确认骨架是好的

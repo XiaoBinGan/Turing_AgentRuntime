@@ -102,6 +102,18 @@ else
   grep -E "^-" /tmp/env-docs.log | head -8 | sed 's/^/     /'
 fi
 
+# ③f 文档新鲜度（不许有作者本机的绝对路径 / 过期版本号）
+#
+# 两处都真踩过：`QUICKSTART.md` 第一条命令是 `cd /Users/supre/...`（别人照抄必失败），
+# `DEPLOY.md` 的示例输出写着 `version=0.1.0`（实际 0.8.0，照着对日志会以为装错了）。
+printf '③f 文档新鲜度 ... '
+if "$PY" scripts/check_doc_freshness.py >/tmp/doc-fresh.log 2>&1; then
+  echo "OK"
+else
+  echo "FAIL"; FAIL=1
+  grep -E "^-" /tmp/doc-fresh.log | head -5 | sed 's/^/     /'
+fi
+
 # ④ 端到端 demo
 if [ "$QUIET" != "-q" ]; then
   printf '④ 端到端场景 ... '
