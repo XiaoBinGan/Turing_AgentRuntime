@@ -27,7 +27,7 @@ memory, RAG, context management, sandboxing, multi-agent, evaluation,
 performance, enterprise architecture, system design, and runtime internals.
 
 Every chapter asks "how would you actually build this". This repository is the
-answer that survived contact with a test suite: **173 modules, 76k lines, 2401
+answer that survived contact with a test suite: **172 modules, 76k lines, 2401
 tests, 11 end-to-end scenarios**, all green and stable across repeated runs.
 
 The central design bet: **the runtime owns the shape, the application owns the
@@ -85,11 +85,39 @@ One mainline, four resource planes, two guarantee planes. Governance fails
 closed (no decision means no); quality fails open (a broken evaluator must not
 stop a turn).
 
-![Architecture overview](docs/design/images/architecture.png)
+```mermaid
+flowchart TB
+    subgraph mainline["主线（五段，实线 = 必装）"]
+        direction TB
+        A["① 接入 serve.py<br/>鉴权 · 限流 · 配额 · 请求体上限 · /v1/turns · SSE"]
+        B["② 编排 Gateway<br/>tenant 校验 · ctx 续跑判定 · 审计落盘<br/>判不出来就是拒绝（fail-closed）"]
+        C["③ 状态 Context（补丁协议）<br/>apply(Patch(op, path, by, value)) · OWNER_TABLE 判权限<br/>patch log = 轨迹 = 重放源 = 预写日志"]
+        D["④ 循环 Loop（有界）<br/>预算 / 步数 / 截止 / 无进展：四类收口<br/>ExecCtx 携带 principal · budget · deadline · trace"]
+        E["⑤ 执行 Dispatcher + LLM adapter<br/>工具表 · scope · 审批 · 幂等 · 脱敏 · 超时"]
+    end
 
-> 这张图由 `scripts/render_architecture.py` 直接画（白底黑字，无填充色）。改结构就改
-> 脚本里的 `_box(...)` 调用重跑 —— 不再依赖外部画图工具，也就不会有"截图对不上代码"，
-> 以及深色主题导出后反相发灰的问题。
+    subgraph planes["四个资源面（虚线 = 按需装配）"]
+        direction LR
+        P1["Tool Plane<br/>MCP 客户端 · 子进程沙箱"]
+        P2["Memory Plane<br/>Extractor 抽取 · 语义召回"]
+        P3["Knowledge Plane<br/>BM25 + 向量 · 切分 · 版本线"]
+        P4["Workflow Plane<br/>DAG · saga · 子 agent"]
+    end
+
+    subgraph guards["两个保障面"]
+        direction LR
+        G1["治理面 Governance<br/>fail-closed：不通过就拒绝"]
+        G2["质量面 Quality<br/>fail-open：评测器坏了不拦回合"]
+    end
+
+    A --> B --> C --> D --> E
+    E -.-> P1
+    E -.-> P2
+    E -.-> P3
+    E -.-> P4
+    P1 -.-> G1
+    P2 -.-> G2
+```
 
 ![Request sequence](docs/design/images/request-sequence.png)
 
@@ -303,7 +331,13 @@ safe to adopt.
 一条主线、四个资源面、两个保障面。治理面 fail-closed（判不出来就是拒绝），
 质量面 fail-open（评测器坏了不能拦住回合）。
 
-![架构全景](docs/design/images/architecture.png)
+```mermaid
+flowchart LR
+    A["接入 serve.py"] --> B["编排 Gateway"] --> C["状态 Context（补丁协议）"]
+    C --> D["循环 Loop（有界）"] --> E["执行 Dispatcher + LLM"]
+    E --> P["四个资源面<br/>Tool · Memory · Knowledge · Workflow"]
+    P --> G["两个保障面<br/>治理 fail-closed · 质量 fail-open"]
+```
 
 ![请求时序](docs/design/images/request-sequence.png)
 
