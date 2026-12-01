@@ -87,7 +87,7 @@ stop a turn).
 
 ![Architecture overview](docs/assets/architecture.png)
 
-![Request sequence](docs/design/images/request-sequence.png)
+![Request sequence](docs/assets/request-sequence.png)
 
 ### The seven decisions that matter
 
@@ -301,7 +301,7 @@ safe to adopt.
 
 ![架构全景](docs/assets/architecture.png)
 
-![请求时序](docs/design/images/request-sequence.png)
+![请求时序](docs/assets/request-sequence.png)
 
 ### 七个关键决定
 
