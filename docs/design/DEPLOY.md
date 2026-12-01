@@ -514,6 +514,8 @@ agent_runtime_http_requests_total       counter   按 path/status 分标签（�
 
 ## 3. 三种典型部署形态
 
+> 本章 §2 讲的是**每个旋钮干什么**；**多个能力同时开**怎么配、怎么验证、彼此有什么影响，见 [`COMBINATIONS.md`](COMBINATIONS.md)。它按组合组织：一份 env 块 + 一行实测装配日志 + 这条组合特有的坑。
+
 ### 3.1 本机开发（scripted LLM + 显式裸奔 + 内存存储）
 
 用于：改代码、跑用例、看事件流。重启即丢数据是**特性**（每次都是干净状态）。

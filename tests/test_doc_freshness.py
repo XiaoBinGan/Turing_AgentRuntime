@@ -60,8 +60,14 @@ class TestDocFreshness(unittest.TestCase):
         self.assertEqual(self._run(), 0)
 
     def test_ips_and_python_versions_are_not_versions(self) -> None:
-        """`127.0.0.1` / `3.14.3` 不能被当成项目版本号 —— 否则门禁就是噪音。"""
-        self._write("README.md", "curl 127.0.0.1:8000，py 3.14.3，wrk 4.2.0\n")
+        """`127.0.0.1` / `3.14.3` / `10.0.0.5` 都不能被当成项目版本号。
+
+        最后那个是真踩过的：`\\b` 让 `10.0.0.5` 里的 `0.0.5` 也匹配上了，
+        于是组合手册里每台内网 Redis 都被判成"过期版本号"。
+        """
+        self._write("README.md",
+                    "curl 127.0.0.1:8000，py 3.14.3，wrk 4.2.0，"
+                    "redis 10.0.0.5 与 172.16.0.10\n")
         self.assertEqual(self._run(), 0)
 
     def test_real_repo_is_clean(self) -> None:

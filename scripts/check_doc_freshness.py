@@ -38,7 +38,9 @@ ALLOWED: dict[str, str] = {
 _HOME_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9_.-]+)")
 # 只抓**本项目形态**的版本号（0.x.y）。否则 127.0.0 / 3.14.3 / 4.2.0
 # 这些 IP、Python、wrk 的版本全会被误报，门禁就成了噪音源。
-_VER_RE = re.compile(r"\b(0\.\d+\.\d+)\b")
+# `\b` 不够：`10.0.0.5` 里的 `0.0.5` 也是单词边界。必须排除"前面还有
+# 数字或点"的情况，否则每个内网 IP 都会被当成过期版本号。
+_VER_RE = re.compile(r"(?<![\d.])(0\.\d+\.\d+)(?![\d.])")
 
 DOCS = ("README.md", "CONTRIBUTING.md")
 
