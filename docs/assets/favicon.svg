@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Turing Agent Runtime">
+  <!-- 白底黑字：与站点浅色主题一致；16px 下仍能认出 T -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#ffffff" stroke="#1f2933" stroke-width="4"/>
+  <!-- T 的横梁用加粗矩形画，不依赖字体，任何渲染器都一样 -->
+  <rect x="16" y="18" width="32" height="8" rx="2" fill="#1f2933"/>
+  <rect x="27" y="18" width="10" height="30" rx="2" fill="#1f2933"/>
+  <!-- 底部一道短横：暗示 patch log / 有界循环的收口 -->
+  <rect x="22" y="46" width="20" height="5" rx="2.5" fill="#1a7f37"/>
+</svg>
