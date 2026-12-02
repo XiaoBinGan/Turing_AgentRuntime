@@ -77,7 +77,8 @@ curl -s http://INSTANCE:PORT/readyz | jq .
 
 1. 如果并发超过 40：**加副本**（实测 2 副本 192 RPS，1.72× 扩展率）
 2. 如果并发不高但延迟高：查上游 LLM（见 §9）与 store（sqlite 写锁）
-3. 如果是工具拖慢：看 `agent_runtime_tool_duration` 分位，确认哪个工具
+3. 如果是工具拖慢：**目前没有工具级耗时指标**（见文末「待补的观测能力」）。
+   只能从单轮响应的 `vertex.steps` 与 `latency_ms` 反推，再对照工具日志的耗时行
 
 ### 不要做
 
@@ -555,15 +556,54 @@ journalctl -u agent-runtime | grep tools.reload_failed
 
 ---
 
+## 告警阈值（可直接抄成规则）
+
+每条的阈值都给**依据**，不给"经验值"：要么来自 `CAPACITY.md` 的实测曲线，要么来自
+本仓的语义边界（比如"墓碑 409 不是故障"）。指标名以 `/metrics` 实际导出为准，
+`AGENT_RUNTIME_METRIC_PREFIX` 改前缀时这些规则要跟着改。
+
+### 现在就能写的规则
+
+| 告警 | PromQL | 阈值 | 依据 | 第一动作 |
+|---|---|---|---|---|
+| `InstanceDown` | `up{job="agent-runtime"} == 0` 或 `agent_runtime_up == 0` | 持续 1m | 进程级；比 `/healthz` 探活早一步发现 | §1 |
+| `ReadyzFailing` | `probe_success{job="agent-runtime-readyz"} == 0` | 持续 2m | `/readyz` 只反映**关键依赖**；非关键项坏了不该报 | §2 |
+| `TurnErrorRateHigh` | `sum(rate(agent_runtime_turns_total{ok="false"}[5m])) / sum(rate(agent_runtime_turns_total[5m])) > 0.05` | 5%（5 分钟窗口） | 单轮失败已经落 `ok="false"`；5% 是"用户开始有感"的量级 | §5 |
+| `TurnLatencyP95High` | `histogram_quantile(0.95, sum by (le) (rate(agent_runtime_turn_duration_seconds_bucket[5m]))) > 0.5` | 500ms | 实测：并发 20 → p95 228ms，并发 40 → p95 494ms（`CAPACITY.md`）；超 500ms 说明并发已过拐点 | §4 |
+| `TurnLatencyP99Critical` | 同上 `quantile=0.99` | 1.5s | 多副本 16 worker 实测 p99 41.9ms；1.5s ≈ 35× 余量，只会是真实故障 | §4 |
+| `WorkflowBacklog` | `agent_runtime_workflow_running > 50` | 50 条 | 单实例跟踪上限由 `WORKFLOW_MAX` 决定；逼近上限时新工单会开始排队 | §9 |
+| `HTTP5xxSpike` | `sum(rate(agent_runtime_http_requests_total{status=~"5.."}[5m])) > 0.1` | 0.1 rps | 本仓出口**刻意不返回 500**（一律结构化 JSON），出现即代码路径异常 | §3 |
+
+### 不能写（会被"规则永远绿"骗到）
+
+| 想要的告警 | 为什么现在写不了 | 现在怎么凑合 |
+|---|---|---|
+| `QuotaRejectionSpike` | 配额拒绝率：`/v1/info` 有 `quota` 字段，但**没有独立指标** | 用 `sum(rate(agent_runtime_http_requests_total{status="429"}[5m]))` 近似，区分不出"配额"还是"限流" |
+| 副作用落盘失败 | 只在**单次响应**的 `vertex.checkpoint_errors` 里，没有计数器 —— 跨请求看不到 | 日志 `grep checkpoint` |
+| 云端缓存命中率 | 依赖上游是否上报 `prompt_tokens_details`（见 `CAPACITY.md` §5.2b），不是本进程能决定的 | 看 `/metrics` 的 `prompt_tokens_cached_total`（有就报，没有就是上游没开） |
+
+**写一条查不到数据的规则比没有更糟**：dashboard 全绿而故障在发生。这三项要么先补 metric
+（`checkpoint_errors_total` / `quota_denied_total`），要么写在人工巡检清单里。
+
+### 已补齐、别再按旧笔记找
+
+| 能力 | 现状 |
+|---|---|
+| 分布式开关状态 | `agent_runtime_info{rate_limit_distributed="false",version="0.8.0"}` **已导出** |
+| Workflow 堆积 | `agent_runtime_workflow_running` **已导出**（gauge，见上表 `WorkflowBacklog`） |
+
 ## 待补的观测能力
 
 以下三项目前**没有指标**，所以没有对应告警。补 metric 是让它们可运维的前提：
 
 | 能力 | 需要的指标 |
 |---|---|
-| 分布式开关状态 | `agent_runtime_info{rate_limit_distributed}` |
+| 配额拒绝率 | `agent_runtime_quota_denied_total{tenant}` |
+| 工具级耗时 | `agent_runtime_tool_duration_seconds{tool,ok}`（现在只能从 `vertex.steps` 反推） |
 | 副作用落盘失败 | `agent_runtime_checkpoint_errors_total` |
-| Workflow 堆积 | `agent_runtime_workflow_running` |
+
+> 分布式开关状态（`info{rate_limit_distributed}`）与 Workflow 堆积
+> （`workflow_running`）**已经有指标了** —— 见上一章的阈值表。
 
 在那之前，只能靠 §6/§7/§8 的人工核对。**写一条查不到数据的告警规则
 比没有更糟** —— 它会让人以为有覆盖。

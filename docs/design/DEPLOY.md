@@ -1255,6 +1255,24 @@ grep -o '"event": "tools.loaded"[^}]*' <你的启动日志>   # 这才是权威
 | sqlite 表结构 `user_version` | `PRAGMA user_version` | `3`（`core/sqlite_store.py::SQLITE_SCHEMA_VERSION`） | **自动向前迁移**（建表 → 补列 → 建索引，幂等） |
 | 会话 `schema_version` | `SessionStore` 落盘文档 | `1`（`core/session.py::_SCHEMA_VERSION`） | 该会话读不出来（报"不认识"），不影响其他会话 |
 
+### 7.1b 升级前必须做的三件事
+
+```bash
+# ① 新版本自身是绿的（在预发/本机跑，不是在生产的库上跑）
+./verify.sh                        # 10 道门禁；② 会用完整的测试套件跑一遍
+./scripts/smoke.sh --port 8000 --check-shutdown    # 起一个进程实测 9 项
+
+# ② 备份：sqlite 用 .backup（cp 正在写的库会拿到半页），file/redis 按各自方式
+#    备份的存在与否**决定回滚能不能做** —— 跨 envelope 版本时它只是唯一退路
+
+# ③ 记录当前版本与前缀，回滚时要对得上
+curl -s $BASE/metrics | grep agent_runtime_info   # {rate_limit_distributed="false",version="0.8.0"}
+docker inspect --format '{{.Config.Image}}' <container>
+```
+
+**升级前不备份 = 放弃回滚选项**：`STORE_SCHEMA_VERSION` 一旦 +1，老代码读到新落盘会
+`StoreSchemaMismatch`（拒绝猜），此时只有备份库能救。
+
 ### 7.2 升级步骤（零停机）
 
 ```bash
@@ -1298,6 +1316,19 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 # 3) 冒烟（这一步是"回滚成功"的唯一证据，不是"进程起来了"）
 ./scripts/smoke.sh --port 8000 --key "$KEY" --check-shutdown
 ```
+
+### 7.3b 终态数据（墓碑）与版本共存
+
+跑完的回合会留一块墓碑（约 264 字节，`phase=DONE`/`ABORTED`，不可续跑）。它**跨版本安全**：
+
+| 情况 | 行为 |
+|---|---|
+| 老版本读到新版本写的墓碑 | 信封 `schema_version` 没变（墓碑用的是同一套信封），照旧识别为终态 → 409 |
+| 新版本读到老版本留的**完整快照 + phase=DONE** | 按终态处理（`is_terminal_payload` 认 phase），不会误当"待续跑"去 resume |
+| 回滚后墓碑还在 | 不影响正确性，只占目录项。要么留着让 `AGENT_RUNTIME_TOMBSTONE_TTL_S` 到点清，要么手工删 `*.json` |
+
+**唯一要小心的是别手工删"看起来没用"的文件**：`delete()` 是收敛点（还会清孤儿临时文件），
+直接 `rm` 反而会留下 `.tmp.*` 残骸。
 
 ### 7.4 配置变更的生效方式
 
