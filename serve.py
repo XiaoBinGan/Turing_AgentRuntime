@@ -280,6 +280,11 @@ VERSION = "0.8.0"
 #: 服务名（进日志的 `service` 字段与 /v1/info）
 SERVICE_NAME = "agent-runtime"
 
+#: admin 端点的路径模式（`fnmatch` 通配，由 `auth.install_auth` 解释）。
+#: 配了 `AGENT_RUNTIME_ADMIN_TOKEN` 时这些路径从**用户鉴权**里豁免 ——
+#: admin token 是独立凭据，端点自己校验；见 `create_app` 里的说明。
+ADMIN_PATH_PATTERNS: tuple[str, ...] = ("/v1/admin", "/v1/admin/*")
+
 #: Prometheus 抓取端认的 Content-Type。`version=` 参数不是装饰：抓取端按它选解析器。
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4"
 
@@ -3837,6 +3842,18 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     #: `runtime:run` scope 就放行。
     app.state.admin_token = str(admin_token or "").strip()
     if authenticator is not None:
+        # **admin token 是独立凭据，不是"第二个用户凭据"。**
+        # 早先 `/v1/admin/*` 也要过用户鉴权中间件，于是同时开启 API_KEYS 与
+        # ADMIN_TOKEN 时热加载彻底不可用：
+        #   * `Authorization: Bearer <admin>` → 中间件按 JWT 处理 → 403
+        #     「未启用 Bearer/JWT」（只配了 API key 时）；
+        #   * `X-API-Key` + `Bearer <admin>` → 403「同时提供了两种凭据」；
+        #   * `X-Admin-Token: <admin>` → 中间件先一步 401。
+        # 所以只要 admin_token 配了，就把 admin 前缀**从用户鉴权里豁免**：
+        # 端点自己用 `secrets.compare_digest` 校验 admin token（fail-closed，
+        # 没配 token 时端点根本不注册）。这样两条凭据轴互不干扰。
+        if app.state.admin_token:
+            exempt_paths = (*tuple(exempt_paths or ()), *ADMIN_PATH_PATTERNS)
         install_auth(
             app, authenticator,
             protect_paths=protect_paths,

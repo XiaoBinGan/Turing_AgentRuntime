@@ -222,3 +222,62 @@ class P3SmallFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class AdminTokenIsItsOwnCredential(unittest.TestCase):
+    """复测报告 §2：鉴权 + admin token 同时开启时，admin token 单独进不了门。
+
+    修前三种写法全挂：`Bearer <admin>` → 403「未启用 Bearer/JWT」；
+    `X-API-Key` + `Bearer <admin>` → 403「同时提供了两种凭据」；
+    `X-Admin-Token` → 中间件先一步 401。
+
+    根因：admin token 被当成"第二个用户凭据"，`/v1/admin/*` 也要过用户鉴权
+    中间件。它是**独立凭据轴** —— 配了它就从前缀豁免，端点自己定长比较。
+    """
+
+    ENV = {"AGENT_RUNTIME_API_KEYS": "sk-qa:acme:runtime:run",
+           "AGENT_RUNTIME_ADMIN_TOKEN": "qa-admin",
+           "AGENT_RUNTIME_AUTH": "on"}
+
+    def setUp(self) -> None:
+        self._env = mock.patch.dict(os.environ, self.ENV, clear=False)
+        self._env.start()
+        self.client = TestClient(serve.create_app_from_env(serve_entry=True))
+
+    def tearDown(self) -> None:
+        self._env.stop()
+
+    def test_bearer_admin_token_alone(self) -> None:
+        r = self.client.post("/v1/admin/tools/reload",
+                             headers={"Authorization": "Bearer qa-admin"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_x_admin_token_alone(self) -> None:
+        r = self.client.post("/v1/admin/tools/reload",
+                             headers={"X-Admin-Token": "qa-admin"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_both_credentials_together(self) -> None:
+        """用户凭据 + admin token 同时给也必须放行（它们是两条轴，不是二选一）。"""
+        r = self.client.post("/v1/admin/tools/reload",
+                             headers={"Authorization": "Bearer qa-admin",
+                                      "X-API-Key": "sk-qa"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_wrong_admin_token_still_blocked(self) -> None:
+        r = self.client.post("/v1/admin/tools/reload",
+                             headers={"X-Admin-Token": "wrong"})
+        self.assertEqual(r.status_code, 403)
+        r2 = self.client.post("/v1/admin/tools/reload")
+        self.assertEqual(r2.status_code, 403, "没带 token 不能放行")
+
+    def test_user_surface_still_requires_credentials(self) -> None:
+        """豁免只对 admin 前缀生效，用户端点仍然 fail-closed。"""
+        r = self.client.post("/v1/turns", json={"goal": "x", "principal": PRINCIPAL})
+        self.assertEqual(r.status_code, 401)
+
+    def test_no_admin_token_means_no_exemption(self) -> None:
+        """不配 admin token 时不豁免 —— 否则用户鉴权被这条悄悄削弱。"""
+        with mock.patch.dict(os.environ, {"AGENT_RUNTIME_ADMIN_TOKEN": ""}, clear=False):
+            c = TestClient(serve.create_app_from_env(serve_entry=True))
+            self.assertEqual(c.post("/v1/admin/tools/reload").status_code, 401)

@@ -348,6 +348,7 @@ curl -X POST $HOST/v1/admin/tools/reload \
 | **fail-closed** | 任何一步出错都**不替换**。新配置坏掉时保留旧表 —— 换上一张坏表会把"改配置"变成"停服" |
 | **只重载内容** | 按启动时记录的 `AGENT_RUNTIME_TOOLS` 路径重读。**路径变了要重启**：那是配置变更，不是内容变更 |
 | **独立门槛** | 不复用主鉴权：改运行时能力是管理动作，不该只凭普通用户的 `runtime:run` 放行 |
+| **两条凭据轴互不干扰** | 配了 `ADMIN_TOKEN` 时 `/v1/admin/*` **从用户鉴权里豁免**，由端点自己定长比较。所以同时启用 `API_KEYS`/JWT 与 admin token 时，admin token 单独可用（`Authorization: Bearer <admin>` 或 `X-Admin-Token: <admin>`）；两者一起给也放行。早先它被当成"第二个用户凭据"，导致这种组合下热加载完全不可用 |
 
 ### 审批端点
 
@@ -1403,5 +1404,5 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 | [`STATUS.md`](STATUS.md) | 全景图、七道门禁现状、模块与用例分布 |
 | [`TOOLS.md`](TOOLS.md) | 工具注册（YAML / MCP）与 `side_effect`/`risk_tier` 选择 |
 | [`../ARCH-CHECKLIST.md`](../ARCH-CHECKLIST.md) | 架构文档逐项落地清单（每项标了模块与测试文件） |
-| [`../verify.sh`](../verify.sh) | 七道门禁（①语法 ②1602 用例 ③契约自洽 ④11 场景 ⑤HTTP 面 ⑥真 Milvus ⑦真 Langfuse） |
+| [`../verify.sh`](../verify.sh) | 10 道门禁（语法 · 2430 用例 · 契约 · 文档事实 · 配置默认 · 开放项 · 环境变量文档 · 文档新鲜度 · 11 场景 · HTTP），另有可选的集群与 langfuse 两块 |
 | [`../scripts/smoke.sh`](../scripts/smoke.sh) | 部署后一键冒烟（9 项检查） |
