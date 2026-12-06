@@ -276,6 +276,25 @@ class AdminTokenIsItsOwnCredential(unittest.TestCase):
         r = self.client.post("/v1/turns", json={"goal": "x", "principal": PRINCIPAL})
         self.assertEqual(r.status_code, 401)
 
+
+    def test_factory_entry_with_both_credentials(self) -> None:
+        """**走真正的工厂入口**（不是 helper）验一次 —— 复测方要求的那条回归。
+
+        `app_factory()` 是 uvicorn 多 worker 的入口，它和 `main()` 曾经的差别
+        正是这类 bug 的温床，所以这条用例直接调它，不经 `create_app_from_env`
+        的便利参数。
+        """
+        with mock.patch.dict(os.environ, self.ENV, clear=False):
+            c = TestClient(serve.app_factory())
+            self.assertEqual(
+                c.post("/v1/admin/tools/reload",
+                       headers={"Authorization": "Bearer qa-admin"}).status_code, 200)
+            self.assertEqual(
+                c.post("/v1/admin/tools/reload").status_code, 403)
+            self.assertEqual(
+                c.post("/v1/turns", json={"goal": "x",
+                                          "principal": PRINCIPAL}).status_code, 401)
+
     def test_no_admin_token_means_no_exemption(self) -> None:
         """不配 admin token 时不豁免 —— 否则用户鉴权被这条悄悄削弱。"""
         with mock.patch.dict(os.environ, {"AGENT_RUNTIME_ADMIN_TOKEN": ""}, clear=False):
