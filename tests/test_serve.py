@@ -750,12 +750,20 @@ class TestErrorHandlers(unittest.TestCase):
         self.assertEqual(response.status_code, 405)
         self.assertEqual(response.json()["error"], "method_not_allowed")
 
-    def test_malformed_json_is_json_422(self):
+    def test_malformed_json_is_json_400(self):
+        """**语法错误是 400，不是 422。**
+
+        422 的含义是"JSON 合法但字段不对"；body 根本不是 JSON 说明客户端拼错了。
+        混成 422 时 `fields[].field` 里只有一个字符偏移（`"9"`），调用方拿不到
+        任何可操作信息 —— 那是把"我拼错了"伪装成"服务端不认这个字段"。
+        """
         client = TestClient(make_app())
         response = client.post("/v1/turns", content=b"{not json",
                               headers={"content-type": "application/json"})
-        self.assertEqual(response.status_code, 422)
-        self.assertEqual(response.json()["error"], "validation_error")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "invalid_json")
+        self.assertEqual(response.json()["fields"][0]["field"], "body",
+                         "字段名不能是字符偏移，必须是 body")
 
 
 # ══════════════════════════════════════════════════════════════

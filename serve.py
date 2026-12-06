@@ -305,6 +305,10 @@ SSE_HEADERS = {
 #: 映射理由见模块 docstring「状态码映射为什么这么定」。
 STATUS_BY_CODE: dict[str, int] = {
     "": 200,
+    # **有界收口 ≠ 服务端故障**：步数耗尽 / 无进展 / 预算耗尽 是"这一轮没达成目标"，
+    # 请求本身被正确处理了。返 5xx 会教客户端重试，而重试同一个 goal 通常还是耗尽 ——
+    # 于是故障被放大成重试风暴。成败由 `ok=false` + `phase` + `term_reason` 表达。
+    "turn_failed": 200,
     "bad_request": 400,
     "unauthorized": 401,
     "forbidden": 403,
@@ -566,6 +570,19 @@ def _missing_identity(body: Any, authed: Any) -> list[dict]:
                                         "启用鉴权后由凭据提供）"),
                             "type": "missing"})
     return missing
+
+
+def _nul_field(goal: Any) -> dict | None:
+    """`goal` 里的 NUL 字节必须拒。
+
+    它被接受时不会立刻出事，但下游任何一环（写文件、拼 shell、写数据库文本列）
+    都会在**别的地方**炸或截断 —— 那时离现场已经很远。字符集层面的问题就在
+    进门口解决，代价是一条 422。
+    """
+    if isinstance(goal, str) and "\x00" in goal:
+        return {"field": "goal", "message": "不能包含 NUL 字节（\\u0000）",
+                "type": "value_error"}
+    return None
 
 
 def _validation_payload(path: str, fields: list[dict]) -> dict:
@@ -879,10 +896,26 @@ def _node_facts(raw: Any) -> tuple[bool, int, str, str]:
         steps = max(0, int(data.get("steps") or 0))
     except (TypeError, ValueError):
         steps = 0
-    return (bool(data.get("ok")),
+    # **只看 ok 会把失败节点记成 done。** Gateway 现在已让 ok 跟 phase 对齐，
+    # 但工作流节点还多一层要求：`phase==DONE` + `term_reason==DONE` + 非 partial。
+    # 三个条件一起看，是因为这一层拿到的是**任意 runner** 的返回值（可能是别人的
+    # 实现，ok 字段可能不老实），而"这一节点到底完成了没有"是流水线的核心事实。
+    raw_ok = bool(data.get("ok"))
+    phase = str(data.get("phase") or "")
+    term = str(data.get("term_reason") or "")
+    partial = bool(data.get("partial"))
+    # `ok` 是权威，但**终态失败标记可以推翻它**：任何一个已知的失败收口出现，
+    # 这个节点就没完成。用"失败清单"而不是"必须等于 DONE"，是因为这一层要容忍
+    # 别的 runner 的自定义标记（续跑回填用的是 `RESUMED`，它不是失败）。
+    failed = (phase in ("FAILED", "ABORTED")
+              or term in ("FAILED", "ABORTED", "DEADLINE", "BUDGET", "MAX_STEPS",
+                          "NO_PROGRESS", "UNRECOVERABLE")
+              or partial)
+    ok = raw_ok and not failed
+    return (ok,
             steps,
             str(data.get("error") or ""),
-            str(data.get("term_reason") or ""))
+            term)
 
 
 def _node_skipped(name: str, reason: str) -> Any:
@@ -2028,7 +2061,18 @@ def _probe_inner(spec: DepSpec) -> dict:
     ping = getattr(obj, "ping", None)
     if callable(ping):
         ok = bool(ping())
-        return {**base, "ok": ok, "probe": "ping",
+        # `ping` 只证明"服务端活着"，不说明**是哪个后端**。早先这里直接 return，
+        # 于是 `/v1/info.backends` 里凡是走 ping 的依赖都是空串 —— 运维看不出
+        # 这台机器的 KV 到底是 redis 还是内存。补一次 info() 只为取名字（best-effort）。
+        kind = ""
+        info = getattr(obj, "info", None)
+        if callable(info):
+            try:
+                payload = _info_dict(info())      # 只调一次：info() 可能真有 IO
+                kind = str(payload.get("kind") or payload.get("backend") or "")
+            except Exception:                     # noqa: BLE001 - 名字取不到不影响探活
+                kind = ""
+        return {**base, "ok": ok, "probe": "ping", "kind": kind,
                 "detail": "" if ok else "ping() 返回 False（服务端不可达）"}
 
     # ② info()：后端自述。`available=False` 就是"配了但没生效"
@@ -3642,8 +3686,10 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         if _tombstone_sweeper is not None:
             _tombstone_sweeper.start()
         server = getattr(app.state, "server", None)
-        driver = SignalDriver(shutdown, logger=logger,
-                              on_drained=_exit_server(server))
+        driver = SignalDriver(
+            shutdown, logger=logger,
+            on_drained=_exit_server(
+                server, self_exit=bool(getattr(app.state, "serve_entry", False))))
         installed = driver.install(loop)
         app.state.signal_driver = driver
         app.state.signals = installed
@@ -3722,6 +3768,9 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     app.state.tool_dispatcher = _tool_dispatcher
     app.state.tool_loader_env = _tool_loader_env or {}
     app.state.tool_configured = _tool_configured
+    #: 是否服务入口装载（`create_app_from_env(serve_entry=True)`）——见 `_exit_server`。
+    #: 普通 `create_app()` 没有这东西，所以这里先给默认值，避免 AttributeError。
+    app.state.serve_entry = False
     app.state.session_enabled = _session_enabled
 
     # ── Workflow 显式入口（B）的执行器 ──
@@ -3853,6 +3902,9 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             return JSONResponse(content=_shutting_down_payload(), status_code=503)
         # 未启用鉴权时，请求体是**唯一**的身份来源，必须给
         missing = _missing_identity(body, _header_principal(request))
+        nul = _nul_field(getattr(body, "goal", ""))
+        if nul:
+            missing = [*missing, nul]
         if missing:
             _observe_http(metrics, "/v1/turns", 422)
             return JSONResponse(
@@ -4137,6 +4189,17 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         # 把 Gateway 的拒绝翻译成这个端点自己的语义。
         # `resume_failed` = 载入失败/不存在 → 404（同时也是防枚举：不区分
         # "不存在"与"存在但不是你的"）。
+        # **跨租户也按 404 处理**：`forbidden` 会把"这个 ctx 存在、属于别人"告诉
+        # 调用方 —— 那是一个 IDOR 探测面。docstring 一直写的是 404，实现却在
+        # 错误码表里落到 403。这里统一成 ctx_not_found（Gateway 层仍返回 forbidden，
+        # 那是内部语义；HTTP 面不泄露存在性）。
+        if (not result.ok
+                and error_code(result.error) == "forbidden"):
+            _observe_http(metrics, "/v1/turns/resume", 404)
+            return JSONResponse(
+                content={"error": "ctx_not_found", "status": 404,
+                         "detail": f"ctx_id={ctx_id} 不存在、已过期或无权访问"},
+                status_code=404)
         if not result.ok and result.error.startswith("resume_failed"):
             _observe_http(metrics, "/v1/turns/resume", 404)
             return JSONResponse(
@@ -4305,7 +4368,10 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
 
         _observe_http(metrics, "/v1/workflows", 202)
         return JSONResponse(
+            # 键名与列表/详情保持一致（它们回 `id`）。两个都给一版：老客户端
+            # 读 `workflow_id` 不坏，新客户端不用猜。
             content={"workflow_id": state.id,
+                     "id": state.id,
                      "status": "accepted",
                      "spec_name": state.spec_name,
                      "layers": [list(layer) for layer in state.layers],
@@ -4627,6 +4693,16 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             fields.append({"field": ".".join(loc) or "body",
                            "message": str(err.get("msg", "")),
                            "type": str(err.get("type", ""))})
+        # **语法错误 ≠ 语义错误**：body 根本不是 JSON 是 400（客户端构造错了），
+        # 字段缺失/取值非法才是 422。混成 422 会让客户端把"我拼错了"当成
+        # "服务端不认这个字段"，而 `fields[].field` 里只有字符偏移（"9"）时尤其难查。
+        if fields and all(item.get("type") == "json_invalid" for item in fields):
+            return JSONResponse(
+                content={"error": "invalid_json", "status": 400,
+                         "detail": "请求体不是合法 JSON",
+                         "fields": [{"field": "body", "message": item.get("message", ""),
+                                     "type": "json_invalid"} for item in fields]},
+                status_code=400)
         detail = _validation_detail(fields)
         return JSONResponse(
             content={"error": "validation_error", "detail": detail,
@@ -4694,13 +4770,46 @@ def _result_response(result: Any) -> Response:
     return JSONResponse(content=payload, status_code=status, headers=headers)
 
 
-def _exit_server(server: Any) -> Callable[[dict], None]:
-    """drain 完了让 uvicorn 退出（`should_exit` 是它公开的退出开关）。"""
+def _exit_server(server: Any, *, self_exit: bool = False) -> Callable[[dict], None]:
+    """drain 完了让进程退出。
+
+    两条路径必须都退得掉：
+
+      * **main()**：`app.state.server` 是我们的，置 `should_exit` 即可，uvicorn 走
+        正常 shutdown（lifespan 里还能收尾工具与指标）。
+      * **app_factory()（多 worker）**：`server` 是 **None** —— 那个 uvicorn.Server
+        属于 uvicorn 自己，我们拿不到引用。早先这里直接 `return`：drain 完成、
+        `server.drained` 也打了，但没人置退出标志，进程就挂在事件循环里，
+        systemd/k8s 只能等超时后 SIGKILL —— drain 的意义被完全抵消。
+
+    退路：**恢复默认的信号处理并重发同一个信号**。这样终止原因仍是 SIGTERM
+    （父进程看到的退出码正确），而不是凭空 `os._exit(0)` 掩掉退出语义。
+    """
     def _callback(report: dict) -> None:
-        if server is None:
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.should_exit = True
             return
-        with contextlib.suppress(Exception):
-            server.should_exit = True
+        if not self_exit:
+            # 进程内装配（测试 / 库用法）：**绝不**自己退出。drain 只是收尾动作，
+            # 退不退出由宿主决定。
+            return
+        # 工厂模式：先把处理器还原，再给自己发一次 SIGTERM。
+        def _die() -> None:
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            with contextlib.suppress(Exception):
+                os.kill(os.getpid(), signal.SIGTERM)
+            # 兜底：信号被别处吞掉时也要退（drain 已经完成，不再有在飞请求）
+            with contextlib.suppress(Exception):
+                os._exit(0)
+
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_soon_threadsafe(_die)
+        except RuntimeError:
+            threading.Thread(target=_die, name="drain-exit", daemon=True).start()
     return _callback
 
 
@@ -5532,6 +5641,98 @@ def _csv(value: Any) -> list[str] | None:
                               text.replace(",", " ").split()) if part]
 
 
+def create_app_from_env(env: Any = None, *,
+                        metrics: Any = None,
+                        logger: Any = None,
+                        shutdown: Any = None,
+                        serve_entry: bool = False) -> Any:
+    """**从环境变量装配 app** —— `main()` 与 `app_factory()` 的唯一入口。
+
+    为什么必须共用：`uvicorn --workers N` 只接受 `"module:factory"` 导入字符串，
+    每个 worker 进程各自 import 并调用 `app_factory()`，那里**拿不到** main() 里
+    已经解析好的关键字参数。早先 `app_factory()` 直接 `return create_app()`：
+    同一份环境变量，单 worker 走 main() 会装鉴权，多 worker 走工厂就**静默变成
+    裸奔** —— 无凭据请求拿到请求体自报的任意租户，admin 端点也不注册，启动日志
+    没有任何异常。这是最难发现的一类安全回归。
+
+    所以：鉴权、admin token、护栏参数一律在这里解析一次，两条路径都走它。
+    """
+    env = os.environ if env is None else env
+    metrics = metrics if metrics is not None else Metrics(
+        prefix=str(env.get("AGENT_RUNTIME_METRIC_PREFIX") or "agent_runtime"))
+    logger = logger if logger is not None else JsonLogger(
+        level=str(env.get("AGENT_RUNTIME_LOG_LEVEL") or "INFO"), service=SERVICE_NAME)
+    shutdown = shutdown if shutdown is not None else ShutdownCoordinator(
+        drain_timeout_s=float(env.get("AGENT_RUNTIME_DRAIN_TIMEOUT_S") or 10.0))
+
+    mode = resolve_auth_mode(env=env)
+    authenticator: Authenticator | None = None
+    if mode == "enforced":
+        authenticator = require_auth_config(env=env)   # 缺凭据 → StartupRefused
+        try:
+            logger.info("auth.enforced", schemes=list(authenticator.schemes),
+                        api_keys=len(authenticator.api_keys),
+                        jwt=bool(authenticator.jwt_secret),
+                        allow_anonymous=bool(authenticator.allow_anonymous))
+            if authenticator.allow_anonymous:
+                # 装了鉴权但允许匿名：拿到的是**空 scope** 的匿名身份，不是任意租户。
+                logger.warn(
+                    "auth.anonymous_allowed",
+                    hint=("AGENT_RUNTIME_ALLOW_ANONYMOUS=1：无凭据请求会拿到空 scope "
+                          "的匿名身份（进不了 runtime:run）；要彻底关掉请去掉它"))
+        except Exception:                 # noqa: BLE001
+            pass
+    else:
+        try:
+            logger.warn(
+                "auth.disabled",
+                mode=mode,
+                hint=("显式放行（AGENT_RUNTIME_AUTH=off 或 "
+                      "AGENT_RUNTIME_ALLOW_ANONYMOUS=1）：未安装鉴权中间件，"
+                      "principal 由**请求体**给出，任何客户端都能自称任意租户。"
+                      "仅限本机/内网：公网暴露前请改配 AGENT_RUNTIME_API_KEYS "
+                      "或 AGENT_RUNTIME_JWT_SECRET"))
+            if _has_credentials(env):
+                logger.warn(
+                    "auth.credentials_ignored",
+                    hint=("配置了 AGENT_RUNTIME_API_KEYS / AGENT_RUNTIME_JWT_SECRET，"
+                          "但被 AGENT_RUNTIME_AUTH=off 显式关闭 —— 凭据未被使用"))
+        except Exception:                 # noqa: BLE001
+            pass
+    raw_exempt = env.get("AGENT_RUNTIME_AUTH_EXEMPT")
+    exempt_paths: Sequence[str] = (DEFAULT_EXEMPT_PATHS if raw_exempt is None
+                                   else (_csv(raw_exempt) or ()))
+
+    app = create_app(
+        metrics=metrics, logger=logger, shutdown=shutdown,
+        authenticator=authenticator,
+        auth_required=(mode == "enforced"),
+        protect_paths=_csv(env.get("AGENT_RUNTIME_AUTH_PROTECT")),
+        exempt_paths=exempt_paths,
+        metrics_requires_auth=parse_bool(
+            env.get("AGENT_RUNTIME_METRICS_AUTH"), default=True),
+        metrics_token=str(env.get("AGENT_RUNTIME_METRICS_TOKEN") or "").strip(),
+        admin_token=str(env.get("AGENT_RUNTIME_ADMIN_TOKEN") or "").strip())
+
+    #: drain 完成后能不能**自己退出进程**：只有 `main()` / `app_factory()` 这种
+    #: 真入口才行。测试与库用法下 `create_app()` 造的 app 触发 drain 只是收尾，
+    #: 退不退出由宿主决定（早先用模块级全局标志，结果"先调过 app_factory 的测试
+    #: 进程"里全局被置真，后续 drain 直接把测试进程打死）。
+    app.state.serve_entry = bool(serve_entry)
+
+    # 把**生效的**鉴权状态写进日志：多 worker 与单 worker 语义是否一致，
+    # 至少要在日志里一眼看得出来（不打印 token，只报有没有配）。
+    try:
+        logger.info("auth.mode",
+                    mode=mode,
+                    schemes=list(getattr(authenticator, "schemes", ()) or ()),
+                    admin_token_set=bool(
+                        str(env.get("AGENT_RUNTIME_ADMIN_TOKEN") or "").strip()))
+    except Exception:                     # noqa: BLE001 - 观测面 fail-open
+        pass
+    return app
+
+
 def main() -> None:
     """uvicorn 入口。读环境变量 → 装配 → 装信号 → 起服务。
 
@@ -5586,63 +5787,11 @@ def main() -> None:
     except Exception as exc:            # noqa: BLE001 - 观测面 fail-open
         logger.warn("otel.setup_failed", reason=f"{type(exc).__name__}: {exc}")
 
-    # ── 鉴权：**默认拒绝**（fail-closed）──
-    # 这是本文件唯一一处"主动让进程起不来"的地方，而它正是最该存在的一处：
-    # 一个裸奔的进程（principal 由请求体给出）比一个起不来的进程危险得多。
-    mode = resolve_auth_mode(env=env)
-    authenticator: Authenticator | None = None
-    if mode == "enforced":
-        authenticator = require_auth_config(env=env)   # 缺凭据 → StartupRefused
-        try:
-            logger.info("auth.enforced", schemes=list(authenticator.schemes),
-                        api_keys=len(authenticator.api_keys),
-                        jwt=bool(authenticator.jwt_secret),
-                        allow_anonymous=bool(authenticator.allow_anonymous))
-            if authenticator.allow_anonymous:
-                # 装了鉴权但允许匿名：拿到的是**空 scope** 的匿名身份，不是任意租户。
-                # 这件事必须说出来，否则会被当成"和裸奔一样"（它确实不一样）。
-                logger.warn(
-                    "auth.anonymous_allowed",
-                    hint=("AGENT_RUNTIME_ALLOW_ANONYMOUS=1：无凭据请求会拿到空 scope "
-                          "的匿名身份（进不了 runtime:run）；要彻底关掉请去掉它"))
-        except Exception:                 # noqa: BLE001
-            pass
-    else:
-        authenticator = None
-        try:
-            logger.warn(
-                "auth.disabled",
-                mode=mode,
-                hint=("显式放行（AGENT_RUNTIME_AUTH=off 或 "
-                      "AGENT_RUNTIME_ALLOW_ANONYMOUS=1）：未安装鉴权中间件，"
-                      "principal 由**请求体**给出，任何客户端都能自称任意租户。"
-                      "仅限本机/内网：公网暴露前请改配 AGENT_RUNTIME_API_KEYS "
-                      "或 AGENT_RUNTIME_JWT_SECRET"))
-            if _has_credentials(env):
-                # 配了凭据却被显式关掉：这几乎一定是遗留的开关，必须点名
-                logger.warn(
-                    "auth.credentials_ignored",
-                    hint=("配置了 AGENT_RUNTIME_API_KEYS / AGENT_RUNTIME_JWT_SECRET，"
-                          "但被 AGENT_RUNTIME_AUTH=off 显式关闭 —— 凭据未被使用"))
-        except Exception:                 # noqa: BLE001
-            pass
-
-    raw_exempt = env.get("AGENT_RUNTIME_AUTH_EXEMPT")
-    exempt_paths: Sequence[str] = (DEFAULT_EXEMPT_PATHS if raw_exempt is None
-                                   else (_csv(raw_exempt) or ()))
-
-    app = create_app(metrics=metrics, logger=logger, shutdown=shutdown,
-                     authenticator=authenticator,
-                     # 生产入口永远 fail-closed：上面的 require_auth_config 已经保证
-                     # enforced 模式下 authenticator 非 None，这里是**第二道锁**
-                     # （将来有人改错了上面的分支，也会在 create_app 里炸掉）
-                     auth_required=(mode == "enforced"),
-                     protect_paths=_csv(env.get("AGENT_RUNTIME_AUTH_PROTECT")),
-                     exempt_paths=exempt_paths,
-                     metrics_requires_auth=parse_bool(
-                         env.get("AGENT_RUNTIME_METRICS_AUTH"), default=True),
-                     metrics_token=str(env.get("AGENT_RUNTIME_METRICS_TOKEN") or "").strip(),
-                     admin_token=str(env.get("AGENT_RUNTIME_ADMIN_TOKEN") or "").strip())
+    # 鉴权 / admin token / 护栏参数一律由 `create_app_from_env` 解析。
+    # **不要在 main() 里再复制一份**：多 worker 走 `app_factory()`，两份逻辑
+    # 一旦分叉，就回到"单 worker 401、多 worker 200"的静默裸奔。
+    app = create_app_from_env(env, metrics=metrics, logger=logger,
+                              shutdown=shutdown, serve_entry=True)
     # 多 worker：uvicorn 的 `workers` 只在传**导入字符串**时生效，
     # 传 app 对象会被忽略（uvicorn 会静默单进程跑，这点很容易误判）。
     workers = int(env.get("AGENT_RUNTIME_WORKERS") or 0)
@@ -5688,7 +5837,9 @@ def app_factory() -> Any:
 
     所以多 worker 不是"免费加速"，它等价于多副本部署，只是少了一个反向代理。
     """
-    return create_app()
+    # **必须走 create_app_from_env**：直接 `create_app()` 会让多 worker 实例
+    # 丢掉鉴权与 admin token（单 worker 401、多 worker 200，日志里无异常）。
+    return create_app_from_env(serve_entry=True)
 
 
 if __name__ == "__main__":                # pragma: no cover - 手动启动路径

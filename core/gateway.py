@@ -297,6 +297,16 @@ def _code_only(error: str) -> str:
     return str(error).split(":", 1)[0].strip()
 
 
+def _is_success_phase(phase: str) -> bool:
+    """这个收口算不算"目标达成"。
+
+    `WAITING_USER` 算成功：挂起等审批是一个**成功的当轮结果**（检查点已落盘、
+    工具没执行），客户端不该把它当失败重试。
+    `ABORTED` / `FAILED` / 其它一律不算。
+    """
+    return str(phase) in ("DONE", "WAITING_USER")
+
+
 def _phase_text(phase: Any) -> str:
     if isinstance(phase, Phase):
         return phase.value
@@ -1289,6 +1299,21 @@ class Gateway:
 
         turn.phase = _phase_text(getattr(result, "phase", ""))
         turn.term_reason = _term_text(getattr(result, "term_reason", ""))
+        # **ok 必须跟着 phase / partial 走。**
+        # 早先 `_Turn.ok` 默认 True，只有拒绝/异常/护栏才置 False，于是 Loop 自己
+        # 收口成 `Phase.FAILED`（步数耗尽 / 无进展 / 预算耗尽）的回合仍然 `ok=true`：
+        #   * 客户端按 ok 判成败 → 把失败当成功；
+        #   * `turns_total{ok="true"}` 让成功率与 SLO 失真；
+        #   * 工作流节点只看 ok（`serve.py:_node_facts`）→ 失败节点被记成 done，
+        #     流水线显示 done，`resume` 这条唯一补救路径也永远到不了（409）。
+        # 判据用 **phase 与 partial**，不是"有没有 error"：失败回合可以没有异常，
+        # 它只是没达成目标。
+        if not _is_success_phase(turn.phase) or turn.partial:
+            turn.ok = False
+            if not turn.error:
+                # 出口契约要求失败必带 error；这里给一个稳定的、不含 goal 的码。
+                turn.error = (f"turn_failed: {turn.term_reason or turn.phase}"
+                              f"{' (partial)' if turn.partial else ''}")
         raw_text = getattr(result, "text", "")
         turn.text = self._safe_text(raw_text)
         if not isinstance(raw_text, str):
