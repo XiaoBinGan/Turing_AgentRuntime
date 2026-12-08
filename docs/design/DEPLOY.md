@@ -331,6 +331,26 @@ GET /v1/capabilities   派发器申报的保障（idempotency / approval / rate_
 `needs_approval` 由风险档直接算出（T2+ 为真）。客户端据此决定要不要准备审批 UI，
 不用自己重复实现一遍档位判断。
 
+### 逐次工具事件（同步与流式）
+
+同步响应：
+
+```json
+"vertex": {"tool_calls": [
+  {"tool": "sandbox_run", "call_id": "c1", "ok": true, "kind": "ok",
+   "args_preview": "{\"argv\": \"[\\\"echo\\\", \\\"hi\\\"]\"}", "duration_ms": 12.4,
+   "error_code": "", "step": 1}
+]}
+```
+
+流式：`step` 事件里 `kind="tool"`，字段同上（另有 `preview` 结果摘要）。
+
+| 规则 | 说明 |
+|---|---|
+| **只给摘要** | `args_preview` 截断 120 字符；键名命中 `key/token/secret/password/credential` 一律打码为 `***` |
+| **上界** | 同步列表最多 50 条（长回合不会把响应撑爆）；流式受 `max_steps` 限制，超出只推里程碑 |
+| **加法而非替换** | `budget.tool_calls.used` 仍在，老客户端不受影响 |
+
 ### 工具热加载
 
 ```bash
@@ -349,6 +369,29 @@ curl -X POST $HOST/v1/admin/tools/reload \
 | **只重载内容** | 按启动时记录的 `AGENT_RUNTIME_TOOLS` 路径重读。**路径变了要重启**：那是配置变更，不是内容变更 |
 | **独立门槛** | 不复用主鉴权：改运行时能力是管理动作，不该只凭普通用户的 `runtime:run` 放行 |
 | **两条凭据轴互不干扰** | 配了 `ADMIN_TOKEN` 时 `/v1/admin/*` **从用户鉴权里豁免**，由端点自己定长比较。所以同时启用 `API_KEYS`/JWT 与 admin token 时，admin token 单独可用（`Authorization: Bearer <admin>` 或 `X-Admin-Token: <admin>`）；两者一起给也放行。早先它被当成"第二个用户凭据"，导致这种组合下热加载完全不可用 |
+
+### 取消一个在跑的回合
+
+```bash
+curl -X POST $HOST/v1/turns/$CTX_ID/cancel \
+  -H 'authorization: Bearer <token>' \
+  -d '{"principal":{"user_id":"u","tenant":"acme"}}'   # 未启用鉴权时必填
+```
+
+| 语义 | 说明 |
+|---|---|
+| **协作式** | 在**下一个步骤边界**生效：下一次 LLM 调用前、同一批里下一个工具调用前。**已在执行的工具不会被打断**（CPython 无法安全强杀线程） |
+| **副作用不回滚** | 取消不是事务回滚。已经写出去的东西还在 —— 要撤销得自己补偿 |
+| **并行批次** | `PARALLEL_TOOLS=1` 时一批调用**提交即已发出**，取消挡不住这一批，只能挡住下一批 |
+| **幂等** | 同一个在跑回合重复取消 → 200 `cancelled:true` |
+| **不撒谎** | 回合已经结束 → **409** + 真实 `phase`/`term_reason`，不回报"已取消" |
+| **跨租户** | 与 resume 同规则：**404**，不泄露"存在但不是你的" |
+
+响应：`{"cancelled": true, "ctx_id": "...", "phase": "CANCELLING", "note": "..."}`。
+回合真正停下时，`POST /v1/turns` 的结果是 `phase=ABORTED`、`term_reason=ABORTED`、`ok=false`。
+
+**客户端要知道 ctx_id 才能取消**：同步请求在结束前拿不到它；流式请求的
+`accepted` 事件（seq 0）已经带 `ctx_id` —— 想支持"停止"按钮就用流式。
 
 ### 审批端点
 

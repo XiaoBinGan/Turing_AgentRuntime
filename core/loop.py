@@ -197,6 +197,43 @@ def semantic_fingerprint(action: str) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
+#: 参数摘要里一律打码的键（与审计/日志同一套口径）
+_SECRET_KEY_RE = re.compile(r"(?i)(key|token|secret|password|credential|authorization)")
+
+
+def _args_preview(args: Any, limit: int = 120) -> str:
+    """参数摘要：**脱敏 + 截断 + 稳定排序**。
+
+    为什么要它：UI 要显示"用了哪个工具、参数大概是什么"，但参数里经常有
+    密钥、长文本、整份文件内容。所以只留短摘要，敏感键打码，键按字母序
+    保证同一份调用两次得到同一个字符串（可对比、可进测试）。
+    """
+    if not isinstance(args, Mapping):
+        return ""
+    safe = {}
+    for key in sorted(args, key=lambda k: str(k)):
+        name = str(key)
+        value = args[key]
+        if _SECRET_KEY_RE.search(name):
+            safe[name] = "***"
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            text = str(value)
+            safe[name] = text if len(text) <= 40 else text[:37] + "..."
+        else:
+            safe[name] = type(value).__name__
+    return _short(json.dumps(safe, ensure_ascii=False, sort_keys=True), limit)
+
+
+def _error_code(outcome: Any) -> str:
+    """失败调用的稳定错误码：`kind` 优先，没有就用 reason 的第一段。"""
+    kind = str(getattr(outcome, "kind", "") or "")
+    if kind and kind != "ok":
+        return kind
+    reason = str(getattr(outcome, "reason", "") or "")
+    return reason.split(":", 1)[0].strip()[:40]
+
+
 def _short(text: str, limit: int = 96) -> str:
     text = str(text).replace("\n", " ⏎ ")
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -856,7 +893,8 @@ class Loop:
         return ToolOutcome.failed(f"{reason}：{call.name} 未执行")
 
     def _record(self, ctx, e: ExecCtx, resp: LLMResponse, idx: int,
-                call: NormalizedToolCall, outcome: ToolOutcome) -> Result | None:
+                call: NormalizedToolCall, outcome: ToolOutcome,
+                duration_ms: float | None = None) -> Result | None:
         """一条调用的记账（tool_results / observations / 挂起 / 失败回写）。
 
         抽出来是因为串行与并行必须写**完全相同**的东西 —— 两份记账代码
@@ -864,7 +902,7 @@ class Loop:
         """
         if outcome.kind == "needs_confirmation":
             return self._suspend(ctx, e, resp, idx, call, outcome)
-        self._record_tool_result(ctx, call, outcome)
+        self._record_tool_result(ctx, call, outcome, duration_ms=duration_ms)
         self._record_observation(ctx, call, outcome)
         self._record_failure_history(ctx, call, outcome)
         self._checkpoint_side_effect(ctx, e, call, outcome)
@@ -903,18 +941,29 @@ class Loop:
     def _execute_serial(self, ctx, e: ExecCtx, resp: LLMResponse,
                         fingerprint: str) -> Result | None:
         for idx, call in enumerate(resp.tool_calls):
+            # **每次调用前再查一次取消/硬截止。**
+            # `_pre_check` 只管"步的开头"，而一步里可能有 5-17 个工具调用：
+            # 不在这里查，用户点了停止之后同一批里剩下的调用照样会执行，
+            # 每一个都可能写生产。查在这一层是"最多损失一个已在飞的调用"。
+            if e.aborted or e.deadline_passed():
+                reason = "aborted" if e.aborted else "deadline"
+                self.warnings.append(f"{reason}: 剩余 {len(resp.tool_calls) - idx} 个调用未执行")
+                return None            # 回到主循环，由 `_pre_check` 统一收口
             before = e.budget.tool_calls_used
+            t0 = now_ms()
             try:
                 outcome = _coerce_outcome(
                     self._dispatcher.invoke(call.name, call.args, e), call.name)
             except Exception as exc:                        # 工具层抛异常 → 记失败不炸循环
                 self.warnings.append(f"dispatcher.invoke 异常：{exc}")
                 outcome = ToolOutcome.failed(f"{type(exc).__name__}: {exc}")
+            took_ms = round(now_ms() - t0, 3)
             if e.budget.tool_calls_used == before:
                 # dispatcher 没记账时由 Loop 兜底，保证 tool_calls 预算这道闸有效
                 e.budget.tool_calls_used += 1
 
-            suspended = self._record(ctx, e, resp, idx, call, outcome)
+            suspended = self._record(ctx, e, resp, idx, call, outcome,
+                                     duration_ms=took_ms)
             if suspended is not None:
                 return suspended
 
@@ -923,8 +972,15 @@ class Loop:
 
     # ── 记账（串行/并行共用，避免两份代码漂移）─────────────
     def _record_tool_result(self, ctx, call: NormalizedToolCall,
-                            outcome: ToolOutcome) -> None:
-        """记账④：tool_results。"""
+                            outcome: ToolOutcome,
+                            duration_ms: float | None = None) -> None:
+        """记账④：tool_results。
+
+        除结果本身，还记**这次调用的过程事实**：参数摘要、耗时、错误码。
+        为什么必须记在这里而不是只放日志：`/v1/turns` 的同步响应与 SSE 都从
+        Context 的 `tool_results` 派生 —— 不进 Context 就等于"只在日志里存在"，
+        客户端拿不到（Turing 的 UI 因此只能显示"共 N 次"）。
+        """
         if outcome.result is not None:
             record = outcome.result.to_dict()
         else:
@@ -932,6 +988,12 @@ class Loop:
                       "kind": outcome.kind, "reason": outcome.reason}
         record.setdefault("call_id", call.id)
         record.setdefault("step", self._steps(ctx.snapshot()))
+        # 过程字段：**只放摘要**。完整参数可能带密钥/大块文本，落盘与出网都不合适。
+        record.setdefault("args_preview", _args_preview(call.args))
+        if duration_ms is not None:
+            record.setdefault("duration_ms", round(float(duration_ms), 3))
+        record.setdefault("error_code", "" if outcome.kind == "ok"
+                          else _error_code(outcome))
         ctx.apply(Patch("append", "tool_results", Owner.LOOP, record))
 
     def _record_observation(self, ctx, call: NormalizedToolCall,

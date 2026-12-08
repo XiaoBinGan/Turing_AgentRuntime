@@ -3776,6 +3776,9 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     #: 是否服务入口装载（`create_app_from_env(serve_entry=True)`）——见 `_exit_server`。
     #: 普通 `create_app()` 没有这东西，所以这里先给默认值，避免 AttributeError。
     app.state.serve_entry = False
+    #: 在途回合：`ctx_id -> _Inflight`。取消端点按它找取消信号。
+    #: per-app（不是模块级）—— 测试里多个 app 并存时不会互相看到对方的回合。
+    app.state.inflight = {}
     app.state.session_enabled = _session_enabled
 
     # ── Workflow 显式入口（B）的执行器 ──
@@ -3933,6 +3936,22 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         _ce = request.scope.get("_cancel_event")
         if _ce is not None:
             gateway_request["_cancel_event"] = _ce
+        # **本回合可被取消**：预分配 ctx_id（客户端要在结束前就知道名字），
+        # 建一个 Event 并登记到 `app.state.inflight`。
+        # 复用超时中间件给的 event（如果它已经塞了一个）：一个回合只该有**一个**
+        # 取消信号，两个会导致"超时取消了但用户取消看不到"这种分裂。
+        _ctx = str(gateway_request.get("ctx_id") or "").strip()
+        _inflight = None
+        if not _ctx:
+            _ctx = f"ctx_{uuid.uuid4().hex[:12]}"
+            gateway_request["_ctx_id"] = _ctx
+            _event = _ce if _ce is not None else threading.Event()
+            gateway_request["_cancel_event"] = _event
+            _who = gateway_request.get("principal") or {}
+            _inflight = _Inflight(_ctx, _event,
+                                  str((_who or {}).get("tenant") or ""),
+                                  str((_who or {}).get("user_id") or ""))
+            app.state.inflight[_ctx] = _inflight
         # 进度侧通道：只有**流式**端点需要（子 Agent 的 start/step/finish
         # 要实时推给客户端）。JSON 端点不看播报，注入了也是空转。
         _sink = request.scope.get("_progress_sink")
@@ -3966,6 +3985,10 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
                          "detail": f"{type(exc).__name__}: {exc}",
                          "status": 500},
                 status_code=500)
+        finally:
+            # 注销必须无条件执行：留在表里会让"已结束"在取消端点看来"还在跑"。
+            if _inflight is not None:
+                app.state.inflight.pop(_inflight.ctx_id, None)
         # **`session_id` 被忽略时说出来。**
         # 未装配会话层时它是静默无效的：上游以为"会话已承接"，直到发现模型
         # 没有历史。不返回 422（老客户端带 sessionId 重试不该被拒），但必须
@@ -4128,6 +4151,137 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         return JSONResponse(content={
             "dispatch": dispatch,
             "counts": {"tools": tools_count},
+        }, status_code=200)
+
+    # ── ①a 取消一个在跑的回合 ────────────────────────────────
+    @app.post("/v1/turns/{ctx_id}/cancel", tags=["turns"],
+              summary="请求取消一个正在跑的回合（协作式，幂等）")
+    async def post_turn_cancel(ctx_id: str, request: Request) -> Response:
+        """**取消的 HTTP 入口**。
+
+        在此之前，取消只在 Python 侧存在（`ExecCtx.abort()` / HTTP 超时中间件
+        塞的 `cancel_event`）：UI 点"停止"只断开了自己那一侧的连接，Runtime
+        照样跑完、照样执行工具 —— 界面上"已中断"，磁盘上文件已经写了。
+
+        语义（**说清楚，避免过度承诺**）：
+
+        * **协作式**：在**下一个步骤边界**生效 —— 即下一次 LLM 调用前、
+          以及同一批工具里下一个调用前。**已经在执行的那个工具不会被中断**
+          （CPython 无法安全强杀线程），它产生的副作用**不回滚**。
+        * **幂等**：同一个在跑回合重复取消 → 200，`cancelled=true`。
+        * **不伪造**：回合已经结束（DONE/ABORTED/FAILED）→ **409**，
+          `cancelled=false` + 真实 `phase`/`term_reason`，不回报"已取消"。
+
+        状态码：
+
+            200  已置取消信号（`cancelled=true`，附 `ctx_id` / `phase`）
+            409  回合存在但已经结束（附真实 phase/term_reason）
+            404  ctx_id 不存在 / 不属于调用方（与 resume 同规则，不泄露存在性）
+            422  ctx_id 含非法字符 / 未给身份（未启用鉴权时）
+            503  正在关停
+        """
+        if shutdown.is_shutting_down():
+            _observe_http(metrics, "/v1/turns/cancel", 503)
+            return JSONResponse(content=_shutting_down_payload(), status_code=503)
+
+        if not _CTX_ID_RE.fullmatch(ctx_id):
+            _observe_http(metrics, "/v1/turns/cancel", 422)
+            return JSONResponse(
+                content={"error": "validation_failed", "status": 422,
+                         "detail": f"ctx_id={ctx_id!r} 含非法字符",
+                         "failed": ["ctx_id"]},
+                status_code=422)
+
+        authed = _header_principal(request)
+        if authed is None:
+            # 未启用鉴权时**必须**给出身份：否则任何人都能取消任何租户的回合。
+            body_principal = None
+            try:
+                raw = await request.body()
+                if raw:
+                    body_principal = (json.loads(raw) or {}).get("principal")
+            except Exception:                     # noqa: BLE001 - 解析失败按缺身份处理
+                body_principal = None
+            if not isinstance(body_principal, Mapping) or not (
+                    str(body_principal.get("user_id") or "").strip()
+                    and str(body_principal.get("tenant") or "").strip()):
+                _observe_http(metrics, "/v1/turns/cancel", 422)
+                return JSONResponse(
+                    content={"error": "validation_error", "status": 422,
+                             "detail": "未启用鉴权时必须给出 principal.tenant / user_id",
+                             "fields": [{"field": "principal", "type": "missing",
+                                         "message": "身份来源（未启用鉴权）"}]},
+                    status_code=422)
+            who = {str(k): body_principal.get(k) for k in body_principal}
+        else:
+            who = {"tenant": authed.tenant, "user_id": authed.user_id}
+
+        tenant = str(who.get("tenant") or "")
+        entry = app.state.inflight.get(ctx_id)
+
+        if entry is None:
+            # 没有在途登记：要么从没跑过/已过期（404），要么**已经结束**（409）。
+            # 区分它们靠 store：墓碑给 phase，可续跑的快照给 phase。
+            phase_now, _reason = "", ""
+            try:
+                from core.store import is_tombstone, load_checkpoint, load_tombstone_phase
+                store_obj = getattr(gateway, "store", None)
+                if store_obj is not None:
+                    if is_tombstone(store_obj.load(ctx_id)):
+                        phase_now = str(load_tombstone_phase(store_obj, ctx_id) or "DONE")
+                    else:
+                        snap = load_checkpoint(store_obj, ctx_id)
+                        if snap is not None:
+                            phase_now = str(getattr(snap, "phase", "") or "")
+            except Exception:                     # noqa: BLE001 - 读不到按 404
+                phase_now = ""
+            if not phase_now:
+                _observe_http(metrics, "/v1/turns/cancel", 404)
+                return JSONResponse(
+                    content={"cancelled": False, "ctx_id": ctx_id,
+                             "error": "ctx_not_found", "status": 404,
+                             "detail": "该回合不存在、已过期或无权访问"},
+                    status_code=404)
+            _observe_http(metrics, "/v1/turns/cancel", 409)
+            return JSONResponse(
+                content={"cancelled": False, "ctx_id": ctx_id,
+                         "error": "turn_not_running", "status": 409,
+                         "phase": phase_now, "term_reason": phase_now,
+                         "detail": "回合已经结束，没有可取消的东西"},
+                status_code=409)
+
+        # 跨租户与 resume 同规则：**不泄露"存在但不是你的"**。
+        if tenant and entry.tenant and tenant != entry.tenant:
+            _observe_http(metrics, "/v1/turns/cancel", 404)
+            return JSONResponse(
+                content={"cancelled": False, "ctx_id": ctx_id,
+                         "error": "ctx_not_found", "status": 404,
+                         "detail": "该回合不存在、已过期或无权访问"},
+                status_code=404)
+
+        entry.cancelled = True
+        try:
+            entry.event.set()
+        except Exception as exc:                  # noqa: BLE001
+            _observe_http(metrics, "/v1/turns/cancel", 500)
+            return JSONResponse(
+                content={"cancelled": False, "ctx_id": ctx_id,
+                         "error": "internal_error", "status": 500,
+                         "detail": f"{type(exc).__name__}: {exc}"},
+                status_code=500)
+        try:
+            logger.warn("turn.cancel_requested", ctx_id=ctx_id,
+                        age_s=entry.snapshot()["age_s"])
+        except Exception:                        # noqa: BLE001
+            pass
+        _observe_http(metrics, "/v1/turns/cancel", 200)
+        return JSONResponse(content={
+            "cancelled": True,
+            "ctx_id": ctx_id,
+            "phase": "CANCELLING",
+            "term_reason": "",
+            "note": ("在下一个步骤边界生效；已在执行的工具不会被中断，"
+                     "它已产生的副作用不回滚"),
         }, status_code=200)
 
     # ── ①b 续跑挂起的回合（审批）──────────────────────────────
@@ -4774,6 +4928,31 @@ def _tool_public_view(m: Any) -> dict[str, Any]:
         "max_result_bytes": getattr(m, "max_result_bytes", 0),
         "input_schema": getattr(m, "input_schema", None),
     }
+
+
+class _Inflight:
+    """一个**正在跑**的回合：取消端点要能按 ctx_id 找到它的取消信号。
+
+    为什么需要它：`ExecCtx.cancel_event` 只能由**跑回合的那个线程之外**置位，
+    而取消请求来自另一个协程。早先只有 HTTP 超时中间件会塞这个 event，
+    没有公开入口，于是"用户点停止"在 Runtime 侧不存在 —— 界面断了，回合照跑。
+    """
+
+    __slots__ = ("ctx_id", "event", "tenant", "user_id", "started_at", "cancelled")
+
+    def __init__(self, ctx_id: str, event: Any, tenant: str, user_id: str) -> None:
+        self.ctx_id = ctx_id
+        self.event = event
+        self.tenant = tenant
+        self.user_id = user_id
+        self.started_at = time.time()
+        self.cancelled = False
+
+    def snapshot(self) -> dict:
+        return {"ctx_id": self.ctx_id, "tenant": self.tenant,
+                "started_at": round(self.started_at, 3),
+                "age_s": round(time.time() - self.started_at, 3),
+                "cancelled": self.cancelled}
 
 
 def _result_response(result: Any) -> Response:

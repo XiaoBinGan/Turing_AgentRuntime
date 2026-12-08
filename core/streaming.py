@@ -99,8 +99,17 @@ def translate_patch(patch: Any) -> dict | None:
             preview = ", ".join(f"{k}={v}" for k, v in items)[:120]
         elif payload is not None:
             preview = str(payload)[:120]
+        # **逐次调用的事实**：名字 / 参数摘要 / 成败 / 耗时 / 错误码。
+        # 早先只给 `outcome` + 结果预览，UI 显示不出"这次失败是超时还是拒绝"，
+        # 也不知道每个调用花了多久。字段都是加法，老客户端不受影响。
         return {"kind": "tool", "tool": tool, "outcome": kind,
-                "preview": preview, "seq_path": path}
+                "ok": kind == "ok",
+                "preview": preview,
+                "args_preview": str(value.get("args_preview") or ""),
+                "duration_ms": value.get("duration_ms"),
+                "error_code": str(value.get("error_code") or ""),
+                "call_id": str(value.get("call_id") or ""),
+                "seq_path": path}
 
     if root == "observations" and isinstance(value, Mapping):
         return {"kind": "observation", "tool": str(value.get("tool") or ""),

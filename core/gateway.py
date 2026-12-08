@@ -1056,7 +1056,17 @@ class Gateway:
         if not ctx_id:
             ctx = self._new_context(shape["goal"], principal, e)
             self._notify_context(ctx, e)
-            return ctx, f"ctx_{uuid.uuid4().hex[:12]}", False, False, ""
+            # **接入层可以预分配 id**（`_ctx_id`）：取消端点必须在回合**跑完之前**
+            # 就知道这个回合叫什么，而同步请求在结束前拿不到响应体。预分配不改变
+            # 语义（仍是新回合、仍不续跑），只是把"起名"提前到 dispatch 之前。
+            assigned = str(shape.get("_ctx_id") or "").strip()
+            if assigned:
+                try:
+                    from core.store import validate_ctx_id
+                    validate_ctx_id(assigned)
+                except Exception:                      # noqa: BLE001 - 非法就退回自生成
+                    assigned = ""
+            return ctx, (assigned or f"ctx_{uuid.uuid4().hex[:12]}"), False, False, ""
 
         if self.store is None:
             raise _Reject("resume_failed",
@@ -1389,6 +1399,43 @@ class Gateway:
         return out, list(getattr(verdict, "hits", ()) or ()), ""
 
     @staticmethod
+    def _tool_calls_of(ctx: Any, limit: int = 50) -> list[dict]:
+        """把每次工具调用摊成列表（同步响应用）。
+
+        为什么不能只给 `budget.tool_calls.used`：那是个计数，回答不了
+        "用了哪个工具、成没成、花了多久、错在哪" —— 而这些是排障与审计的
+        全部信息。数据已经在 `tool_results` 里（Loop 每次调用 append 一条），
+        这里只负责脱敏裁剪后带出去。
+
+        上界 `limit`：一个长回合可能有几十次调用，无限带出去会把响应撑大；
+        同时给 `truncated` 让调用方知道"还有更多"。
+        """
+        get = getattr(ctx, "get", None)
+        if not callable(get):
+            return []
+        try:
+            rows = get("tool_results")
+        except Exception:                                  # noqa: BLE001
+            return []
+        if not isinstance(rows, list):
+            return []
+        out: list[dict] = []
+        for row in rows[:limit]:
+            if not isinstance(row, Mapping):
+                continue
+            out.append({
+                "tool": str(row.get("tool") or ""),
+                "call_id": str(row.get("call_id") or ""),
+                "ok": str(row.get("kind") or "ok") == "ok",
+                "kind": str(row.get("kind") or ""),
+                "args_preview": str(row.get("args_preview") or "")[:160],
+                "duration_ms": row.get("duration_ms"),
+                "error_code": str(row.get("error_code") or ""),
+                "step": row.get("step"),
+            })
+        return out
+
+    @staticmethod
     def _usage_of(ctx: Any) -> dict:
         """把 Loop 写进 Context 的 `usage` 摊平成 vertex 字段。
 
@@ -1504,6 +1551,8 @@ class Gateway:
         # Loop 早就算好了拆分，这里只是把它带出去；缺失就留空，不编 0。
         if prepared is not None:
             turn.vertex.setdefault("usage", self._usage_of(prepared.ctx))
+            # 逐次工具调用：同步路径的唯一来源（流式另有 step 事件）
+            turn.vertex.setdefault("tool_calls", self._tool_calls_of(prepared.ctx))
         return self._finalize_result(turn, t0)
 
     def _make_side_effect_checkpoint(self, ctx_id: str) -> Any:
