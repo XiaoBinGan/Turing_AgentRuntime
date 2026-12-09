@@ -4455,8 +4455,44 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             pass
         if request.scope.get("_progress_sink") is not None:
             gateway_request["_progress"] = request.scope["_progress_sink"]
+        # **流式回合也必须可取消。**
+        # 同步端点要等回合结束才回 ctx_id，客户端在运行中拿不到它；流式能拿到
+        # （`accepted` 事件里就有）—— 但如果这里不登记，`/cancel` 只会回 404：
+        # "Runtime 说不认识这个回合"。复测就是这样撞上的：UI 显示已中断，
+        # 作业照跑、文件照写。
+        # 与同步端点**同一套**规则：没有 ctx_id 就预分配一个（Gateway 用
+        # `_ctx_id` 认它），一个回合只有一个取消信号（复用中间件的 event）。
+        _ctx = str(gateway_request.get("ctx_id") or "").strip()
+        _inflight = None
+        if not _ctx:
+            _ctx = f"ctx_{uuid.uuid4().hex[:12]}"
+            gateway_request["_ctx_id"] = _ctx
+            _event = _ce if _ce is not None else threading.Event()
+            gateway_request["_cancel_event"] = _event
+            _who = gateway_request.get("principal") or {}
+            _inflight = _Inflight(_ctx, _event,
+                                  str((_who or {}).get("tenant") or ""),
+                                  str((_who or {}).get("user_id") or ""))
+            app.state.inflight[_ctx] = _inflight
+
         _observe_http(metrics, "/v1/turns/stream", 200)
-        return StreamingResponse(_event_stream(gateway, gateway_request, shutdown, logger),
+
+        async def _stream_with_registry() -> AsyncIterator[str]:
+            """包装事件流：**无论正常结束、异常还是客户端断开，都注销登记**。
+
+            `finally` 是唯一可靠的位置：客户端断开会取消这个生成器，
+            只有 `finally` 一定执行。漏了它，取消端会把"已结束"看成"还在跑"，
+            反向把"在跑"看成"不存在"。
+            """
+            try:
+                async for chunk in _event_stream(gateway, gateway_request,
+                                                 shutdown, logger):
+                    yield chunk
+            finally:
+                if _inflight is not None:
+                    app.state.inflight.pop(_inflight.ctx_id, None)
+
+        return StreamingResponse(_stream_with_registry(),
                                  media_type="text/event-stream",
                                  headers=dict(SSE_HEADERS))
 

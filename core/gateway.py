@@ -728,8 +728,17 @@ class Gateway:
 
         budget = self._check_budget(request.get("budget"))
 
+        # `_ctx_id`：接入层**预分配**的 id（取消端点要在回合跑完前就知道名字）。
+        # 必须在这里显式带过去 —— 这个函数是白名单重建，漏掉一个键就等于没传，
+        # 于是 Gateway 自己生成一个新 id，`accepted` 里的地址和登记表里的对不上，
+        # `/cancel` 永远 404（流式取消就是这么坏的）。
+        assigned = request.get("_ctx_id")
+        if assigned is not None and not isinstance(assigned, str):
+            raise _Reject("bad_request", "_ctx_id 必须是 str 或 None")
+
         return {"goal": goal, "principal": raw_principal,
                 "task_id": task_id, "ctx_id": ctx_id,
+                "_ctx_id": (assigned or "").strip(),
                 "deadline_ms": deadline_ms, "budget": budget}
 
     @staticmethod

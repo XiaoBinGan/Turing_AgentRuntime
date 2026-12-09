@@ -256,6 +256,84 @@ class CancelRunning(_Base):
                          f"取消后仍执行了多个调用：{self.mod.CALLS}")
 
 
+class StreamCancel(_Base):
+    """**流式**回合的取消（复测报告 P1：流式 cancel 仍 404）。
+
+    根因：`/v1/turns/stream` 处理器没有登记在途回合 —— 同步端点等回合结束才回
+    ctx_id，客户端在运行中拿不到；流式能拿到 ctx_id，但 Runtime 说"没这个回合"。
+    于是 UI 显示已中断，作业照跑、文件照写。
+    """
+
+    calls = [("slow_echo", {"path": f"/tmp/s{k}"}) for k in range(3)]
+
+    def setUp(self) -> None:
+        os.environ["AGENT_RUNTIME_PARALLEL_TOOLS"] = "0"
+        sys.modules.pop("qaslow", None)
+        super().setUp()
+        self.addCleanup(os.environ.pop, "AGENT_RUNTIME_PARALLEL_TOOLS", None)
+        self.mod = sys.modules.get("qaslow")
+        self.assertIsNotNone(self.mod, "工具模块没被装配加载")
+
+    def _consume(self, box: dict) -> None:
+        with self.client.stream("POST", "/v1/turns/stream",
+                                json={"goal": "跑三条", "principal": P}) as r:
+            name = None
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                if line.startswith("event: "):
+                    name = line[7:].strip()
+                elif line.startswith("data: ") and name:
+                    box.setdefault("events", []).append(
+                        {"type": name, "data": json.loads(line[6:])})
+
+    def test_stream_turn_is_cancellable(self) -> None:
+        box: dict = {}
+        t = threading.Thread(target=self._consume, args=(box,))
+        t.start()
+        self.assertTrue(self.mod.ENTERED.wait(10), "工具从未进入")
+
+        ctx = next(iter(self.app.state.inflight), None)
+        self.assertTrue(ctx, "流式回合没有登记在途 —— /cancel 只会 404")
+
+        r = self.client.post(f"/v1/turns/{ctx}/cancel", json={"principal": P})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["cancelled"])
+
+        self.mod.RELEASE.set()
+        t.join(20)
+
+        # ① 后续调用没有被调度（3 个里只执行 1 个）
+        self.assertEqual(len(self.mod.CALLS), 1,
+                         f"取消后仍执行了多个调用：{self.mod.CALLS}")
+        # ② 流里的 completed 必须如实报 ABORTED
+        completed = [e for e in box.get("events", []) if e["type"] == "completed"]
+        self.assertTrue(completed, "流没有收口事件")
+        self.assertEqual(completed[-1]["data"].get("phase"), "ABORTED",
+                         completed[-1])
+        # ③ 注销：结束后不许留在登记表里
+        self.assertEqual(list(self.app.state.inflight), [])
+
+    def test_accepted_ctx_matches_registry(self) -> None:
+        """`accepted` 里的 ctx_id 必须就是登记表里那个 —— 否则客户端拿到的是死地址。"""
+        box: dict = {}
+        t = threading.Thread(target=self._consume, args=(box,))
+        t.start()
+        self.assertTrue(self.mod.ENTERED.wait(10))
+        ctx = next(iter(self.app.state.inflight), None)
+        accepted = [e for e in box.get("events", []) if e["type"] == "accepted"]
+        if not accepted:                     # 主线程可能还没解析到，稍等
+            deadline = time.time() + 2
+            while not accepted and time.time() < deadline:
+                time.sleep(0.01)
+                accepted = [e for e in box.get("events", []) if e["type"] == "accepted"]
+        self.assertTrue(accepted, "没有 accepted 事件")
+        self.assertEqual(accepted[0]["data"].get("ctx_id"), ctx)
+        self.client.post(f"/v1/turns/{ctx}/cancel", json={"principal": P})
+        self.mod.RELEASE.set()
+        t.join(20)
+
+
 class CancelStates(_Base):
     calls: list[tuple[str, dict]] = []
 
