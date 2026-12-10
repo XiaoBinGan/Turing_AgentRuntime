@@ -331,6 +331,33 @@ GET /v1/capabilities   派发器申报的保障（idempotency / approval / rate_
 `needs_approval` 由风险档直接算出（T2+ 为真）。客户端据此决定要不要准备审批 UI，
 不用自己重复实现一遍档位判断。
 
+### 按回合下发工具集（`AGENT_RUNTIME_DYNAMIC_TOOLS`）
+
+`AGENT_RUNTIME_TOOLS` 是**进程级**静态 YAML：一个进程一套工具。benchmark
+（BFCL 每题一组函数、τ-bench 每个 task 一套域工具）需要**每个回合一套**，
+所以请求体可以带 `tools` + `tool_state`：
+
+```bash
+AGENT_RUNTIME_DYNAMIC_TOOLS=1 ...        # 默认 0 = 关闭，带了 tools 直接报错
+```
+
+```json
+{"goal": "...", "principal": {...},
+ "tools": [{"name": "get_order_details", "description": "查订单",
+            "input_schema": {"type": "object", "properties": {"order_id": {"type": "string"}}},
+            "factory": "bench_retail:make_get_order_details",
+            "side_effect": "read_only", "risk_tier": 0, "timeout_ms": 2000}],
+ "tool_state": {"orders": {"#W1": {"status": "pending"}}}}
+```
+
+| 语义 | 说明 |
+|---|---|
+| **替换而不是合并** | 给了 `tools` 就整体替换进程级工具表 —— 合并会让 A 任务的函数出现在 B 任务的 prompt 里，而 benchmark 分数正是"选对函数" |
+| **`factory` vs `handler`** | `handler` 是无状态函数（`module:fn`）；`factory` 先调 `make(tool_state)` 拿到实现，把任务状态关在闭包里 —— τ-bench 的订单/用户/商品靠它做到"一回合一份状态"，而不是进程级全局字典 |
+| **按回合隔离** | 工具集与状态都只活在这一轮：不进进程注册表、不跨 ctx、不跨租户 |
+| **等于执行调用方给的代码** | 所以默认关。开了这条，`/v1/turns` 的调用方可以决定本进程 import 并执行什么 —— 生产环境不要开，除非调用方就是你自己 |
+| **校验更严** | spec 的字段是白名单，多一个 `secrets`/`max_result_bytes` 直接拒（那是进程级策略，不该由请求改） |
+
 ### 逐次工具事件（同步与流式）
 
 同步响应：

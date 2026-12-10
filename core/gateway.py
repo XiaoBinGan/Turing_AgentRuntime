@@ -230,6 +230,8 @@ class _Prepared:
     quota: dict
     resumed: bool
     suspended: bool = False
+    #: 按回合下发的工具集（`request["_toolset"]`）。None = 用进程级工具表。
+    toolset: Any = None
     #: 续跑一个**挂起**的任务时，人类给的是批准还是拒绝。
     #:
     #: **为什么必须显式传**：早先这里硬编码 `True`，等于"任何人拿着 ctx_id
@@ -608,6 +610,12 @@ class Gateway:
         result = self._execute_guarded(prepared, t0)
 
         # seq=2：终态。失败也走 completed，客户端只需判 ok 字段
+        # **账本走 completed 一起出去。**
+        # 平台侧要"可取消 + 可计费"：同步响应一直有 `vertex.usage/budget/
+        # tool_calls`，而流式只有文本与步数 —— 只做流式的客户端无法计费，
+        # 也无法对账"这一轮花了多少"。字段是加法，老客户端不受影响。
+        vertex = getattr(result, "vertex", None) or {}
+        ledger = {k: vertex[k] for k in ("usage", "budget", "tool_calls") if k in vertex}
         yield self._event("completed", 2, {
             "text": result.text,
             "steps": result.steps,
@@ -616,6 +624,8 @@ class Gateway:
             "term_reason": result.term_reason,
             "error": result.error,
             "audit_id": result.audit_id,
+            "partial": bool(getattr(result, "partial", False)),
+            **ledger,
         })
 
     @staticmethod
@@ -680,6 +690,7 @@ class Gateway:
                          resumed=resumed, suspended=suspended,
                          phase_text=phase_now,
                          decision=decision,
+                         toolset=shape.get("_toolset"),
                          reason=str(request.get("reason") or "")[:2000])
 
     # ── ① 请求形状 ─────────────────────────────────────────
@@ -736,9 +747,21 @@ class Gateway:
         if assigned is not None and not isinstance(assigned, str):
             raise _Reject("bad_request", "_ctx_id 必须是 str 或 None")
 
+        # `_toolset` / `_tool_state`：接入层按回合下发的工具集（benchmark 用）。
+        # 同样必须显式带过去 —— 这个函数是白名单重建，漏一个键等于没传，
+        # 于是"请求里带了工具集，模型却一个工具都看不到"，而且**不报错**。
+        toolset = request.get("_toolset")
+        if toolset is not None and not isinstance(toolset, (list, tuple)):
+            raise _Reject("bad_request", "_toolset 必须是列表")
+        tool_state = request.get("_tool_state")
+        if tool_state is not None and not isinstance(tool_state, Mapping):
+            raise _Reject("bad_request", "_tool_state 必须是对象")
+
         return {"goal": goal, "principal": raw_principal,
                 "task_id": task_id, "ctx_id": ctx_id,
                 "_ctx_id": (assigned or "").strip(),
+                "_toolset": list(toolset) if toolset is not None else None,
+                "_tool_state": dict(tool_state) if isinstance(tool_state, Mapping) else None,
                 "deadline_ms": deadline_ms, "budget": budget}
 
     @staticmethod
@@ -1237,7 +1260,13 @@ class Gateway:
             trace = self._start_trace(prepared)          # 观测面：fail-open
             if trace is not None:
                 turn.vertex["trace"] = type(trace).__name__
-            loop = self.loop_factory(prepared.goal, prepared.tenant_ctx)
+            toolset = getattr(prepared, "toolset", None)
+            if toolset is None:
+                loop = self.loop_factory(prepared.goal, prepared.tenant_ctx)
+            else:
+                # 只有请求**显式**带了工具集才走三参；两参工厂（老接入层）不受影响。
+                loop = self.loop_factory(prepared.goal, prepared.tenant_ctx,
+                                         toolset)
             run = getattr(loop, "resume" if prepared.suspended else "run", None)
             if not callable(run):
                 raise TypeError(

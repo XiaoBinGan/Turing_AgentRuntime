@@ -1068,3 +1068,79 @@ def load_tools_from_env(env: Mapping[str, str] | None = None) -> LoadedTools:
     if raw is None or str(raw).strip() == "":
         return LoadedTools()
     return load_tools(str(raw).strip(), cwd=Path.cwd())
+
+
+# ══════════════════════════════════════════════════════════════
+# ⑧ 按请求下发的工具集（benchmark / 多租户按 ctx 隔离）
+# ══════════════════════════════════════════════════════════════
+#: 动态工具集里允许出现的字段。**白名单**：一份来自网络的 spec 不该能改
+#: `secrets` / `max_result_bytes` 这类进程级策略。
+_TURNSET_FIELDS = frozenset({
+    "name", "description", "input_schema", "handler", "factory",
+    "side_effect", "risk_tier", "timeout_ms", "per_turn_limit", "required_scope",
+})
+
+
+def build_tools_from_specs(specs: Sequence[Mapping[str, Any]],
+                           *, state: Any = None,
+                           source: str = "<request>") -> "LoadedTools":
+    """把**请求里带下来的工具声明**编成一份独立的工具集。
+
+    为什么需要它：`AGENT_RUNTIME_TOOLS` 是进程级静态 YAML —— 一个进程一套工具。
+    而 benchmark（BFCL 每题一组函数、τ-bench 每个 task 一套域工具）要求
+    **每个回合一套**，且**不能跨 ctx 泄漏**：A 任务的 `get_order_details`
+    不该出现在 B 任务的 prompt 里。
+
+    与静态 YAML 的两点差别（都是为了按请求下发这个场景）：
+
+    * `factory: "module:make"` —— 先调 `make(state)` 拿到实现，再把 `state`
+      关在闭包里。benchmark 的"订单/用户/商品"这类**有状态后端**靠它做到
+      "一个回合一份状态"，而不是进程级全局字典（并发跑两个 task 会互相污染）；
+    * 校验比 YAML 更严：未知字段直接拒 —— spec 是外部输入，多一个 `secrets`
+      就能改掉进程级的脱敏配置。
+    """
+    manifests: list[Any] = []
+    handlers: dict[str, Any] = {}
+    warnings: list[str] = []
+    for idx, spec in enumerate(specs or ()):
+        where = f"{source}[{idx}]"
+        if not isinstance(spec, Mapping):
+            raise ToolConfigError(f"{where}: 工具声明必须是对象")
+        unknown = set(spec) - _TURNSET_FIELDS
+        if unknown:
+            raise ToolConfigError(
+                f"{where}: 未知字段 {sorted(unknown)}（允许：{sorted(_TURNSET_FIELDS)}）")
+        raw = dict(spec)
+        if "factory" in raw:
+            if "handler" in raw:
+                raise ToolConfigError(f"{where}: handler 与 factory 只能给一个")
+            make = _resolve_import(raw.pop("factory"), source, where)
+            try:
+                # `make(state)` 与 `make()` 都支持：按**形参个数**判断，而不是
+                # "state 是不是 None" —— 后者在"任务状态就是 None"时会传给
+                # 一个零参工厂，直接 TypeError。
+                fn = make(state) if _positional_arity(make) >= 1 else make()
+            except Exception as exc:                   # noqa: BLE001
+                raise ToolConfigError(
+                    f"{where}: factory 调用失败 {type(exc).__name__}: {exc}") from exc
+            if not callable(fn):
+                raise ToolConfigError(f"{where}: factory 必须返回可调用对象")
+            # 借 YAML 那条构造路径生成 manifest（字段解析只有一份实现）
+            raw.pop("import", None)
+            manifest, _, warn = _parse_tool_item({**raw, "import": "builtins:len"},
+                                                  idx, source=source)
+            warnings.extend(warn)
+            handlers[manifest.name] = _wrap_handler(manifest.name, fn)
+        elif "handler" in raw:
+            raw["import"] = raw.pop("handler")
+            manifest, wrapped, warn = _parse_tool_item(raw, idx, source=source)
+            warnings.extend(warn)
+            handlers[manifest.name] = wrapped
+        else:
+            raise ToolConfigError(f"{where}: 缺少 handler 或 factory")
+        manifests.append(manifest)
+    names = [m.name for m in manifests]
+    if len(set(names)) != len(names):
+        raise ToolConfigError(f"{source}: 工具名重复 {names}")
+    return LoadedTools(manifests=tuple(manifests), handlers=handlers,
+                       connections=(), warnings=tuple(warnings))

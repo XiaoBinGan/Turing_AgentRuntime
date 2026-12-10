@@ -182,6 +182,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import fnmatch
 import functools
@@ -504,6 +505,17 @@ class TurnRequest(BaseModel):
         default=None, max_length=128,
         description="会话 id。带上 = 承接该会话前几轮的问答骨架（需服务端开 "
                     "AGENT_RUNTIME_SESSION=1）；不带 = 新会话，结果里会返回一个")
+    tools: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=("按回合下发的工具声明（需 AGENT_RUNTIME_DYNAMIC_TOOLS=1）。"
+                     "给了就**替换**进程级工具表，不合并 —— benchmark 每题函数集不同，"
+                     "合并会让 A 任务的函数出现在 B 任务的 prompt 里。"),
+    )
+    tool_state: dict[str, Any] | None = Field(
+        default=None,
+        description=("按回合注入的工具状态（订单/用户/商品这类有状态后端）。"
+                     "只在 tools 里声明了 factory 时有用，且**不出现在 prompt 里**。"),
+    )
     decision: bool | None = Field(
         default=None,
         description="**仅当 ctx_id 指向一个挂起等待确认的任务时有意义**。"
@@ -537,6 +549,12 @@ class TurnRequest(BaseModel):
                       if v is not None}
             if budget:
                 request["budget"] = budget
+        # 按回合下发的工具集走**内部字段** `_toolset`：它是接入层与装配层的
+        # 约定，不是 Gateway 的公开契约（Gateway 只把它递给 loop_factory）。
+        if self.tools is not None:
+            request["_toolset"] = list(self.tools)
+            if self.tool_state is not None:
+                request["_tool_state"] = dict(self.tool_state)
         return request
 
 
@@ -3975,6 +3993,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
                 _observe_http(metrics, "/v1/turns", 403)
                 return _conflict_response(request.url.path, conflict)
             gateway_request["principal"] = _principal_dict(authed)
+        _state_token = _TOOL_STATE.set(gateway_request.get("_tool_state"))
         try:
             # Gateway 是同步的：丢线程池，别把事件循环钉住（否则 /healthz 一起超时）
             result = await asyncio.to_thread(gateway.handle, gateway_request)
@@ -3989,6 +4008,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             # 注销必须无条件执行：留在表里会让"已结束"在取消端点看来"还在跑"。
             if _inflight is not None:
                 app.state.inflight.pop(_inflight.ctx_id, None)
+            _TOOL_STATE.reset(_state_token)
         # **`session_id` 被忽略时说出来。**
         # 未装配会话层时它是静默无效的：上游以为"会话已承接"，直到发现模型
         # 没有历史。不返回 422（老客户端带 sessionId 重试不该被拒），但必须
@@ -4484,6 +4504,10 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             只有 `finally` 一定执行。漏了它，取消端会把"已结束"看成"还在跑"，
             反向把"在跑"看成"不存在"。
             """
+            # contextvar 必须**在生成器自己的上下文里** set/reset：
+            # 请求处理器与响应生成器跑在不同的 Context，token 跨 Context
+            # reset 会直接 ValueError（"created in a different Context"）。
+            token = _TOOL_STATE.set(gateway_request.get("_tool_state"))
             try:
                 async for chunk in _event_stream(gateway, gateway_request,
                                                  shutdown, logger):
@@ -4491,6 +4515,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             finally:
                 if _inflight is not None:
                     app.state.inflight.pop(_inflight.ctx_id, None)
+                _TOOL_STATE.reset(token)
 
         return StreamingResponse(_stream_with_registry(),
                                  media_type="text/event-stream",
@@ -4964,6 +4989,14 @@ def _tool_public_view(m: Any) -> dict[str, Any]:
         "max_result_bytes": getattr(m, "max_result_bytes", 0),
         "input_schema": getattr(m, "input_schema", None),
     }
+
+
+#: 按回合注入的工具状态（τ-bench 的订单/用户/商品这类有状态后端）。
+#: 用 contextvar 而不是参数穿透：`_loop_factory(goal, tenant_ctx, toolset)` 的
+#: 第三参已经被工具集占了，而状态只是"给 factory 用的原料"。
+#: `asyncio.to_thread` 会复制当前上下文，所以线程池里也能读到。
+_TOOL_STATE: contextvars.ContextVar = contextvars.ContextVar(
+    "agent_runtime_tool_state", default=None)
 
 
 class _Inflight:
@@ -5680,7 +5713,7 @@ def build_gateway_from_env(*, logger: Any = None,
             raise RuntimeError(
                 f"知识注册成工具失败：{type(exc).__name__}: {exc}") from exc
 
-    def _loop_factory(goal: str, _tenant_ctx: Any) -> Any:
+    def _loop_factory(goal: str, _tenant_ctx: Any, toolset: Any = None) -> Any:
         llm = _real() if llm_kind == "openai" else _scripted(goal)
         # 工具表来自声明式配置（`AGENT_RUNTIME_TOOLS` 指向 tools.yaml）。
         # 未配置时是**显式空表**："这个进程没有工具"，不是"工具丢了"——
@@ -5688,7 +5721,25 @@ def build_gateway_from_env(*, logger: Any = None,
         # 单轮内并行执行工具调用：**默认开**。
         # 真模型实测一轮会发 5~17 个独立读调用，串行是 p99 的主要来源。
         # 关掉：AGENT_RUNTIME_PARALLEL_TOOLS=0（行为回退到逐条串行）。
-        return Loop(builder, llm, dispatcher, tools=list(tool_manifests),
+        # **按回合下发的工具集**（benchmark / 多租户按 ctx 隔离）。
+        # 给了就整体替换：合并会让 A 任务的函数出现在 B 任务的 prompt 里，
+        # 而 benchmark 的分数正是"选对函数"——泄漏过去等于作弊。
+        turn_tools, turn_dispatcher = tool_manifests, dispatcher
+        if toolset is not None:
+            if not _truthy(e.get("AGENT_RUNTIME_DYNAMIC_TOOLS", "0")):
+                raise ValueError(
+                    "请求带了 tools，但 AGENT_RUNTIME_DYNAMIC_TOOLS 未开启（默认关）："
+                    "按回合下发工具等于让调用方决定本进程执行什么代码，必须显式放行")
+            from toolconfig import build_tools_from_specs
+            loaded = build_tools_from_specs(
+                toolset, state=_TOOL_STATE.get(), source="request.tools")
+            turn_tools = list(loaded.manifests)
+            from plane.tool import Dispatcher, ToolRegistry
+            reg = ToolRegistry()
+            for man in loaded.manifests:
+                reg.register(man, loaded.handlers[man.name])
+            turn_dispatcher = Dispatcher(reg)
+        return Loop(builder, llm, turn_dispatcher, tools=list(turn_tools),
                     planner=planner_obj,
                     parallel_tools=_truthy(e.get("AGENT_RUNTIME_PARALLEL_TOOLS", "1")),
                     max_parallel_tools=int(e.get("AGENT_RUNTIME_MAX_PARALLEL_TOOLS") or 4))

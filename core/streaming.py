@@ -318,6 +318,12 @@ class StreamingGateway:
             # 0,1,2 与 0,1,2 两套编号交替。语义不变（seq 唯一含义是顺序）。
             is_opening = str(payload.get("type")) in ("accepted", "started")
             payload = dict(payload)
+            # **`completed` 必须带账本**：同步响应一直有 `vertex.usage/budget/
+            # tool_calls`，流式只有文本与计数 —— 平台侧"可取消 + 可计费"要求两条
+            # 通道同源。字段是加法，老客户端不受影响。
+            # 账本由 `Gateway.handle_stream` 的 `completed` 事件自带
+            # （usage/budget/tool_calls/partial），这里不再二次拼装 ——
+            # 两份拼装代码迟早会分叉，而分叉的那份不会报错。
 
             if is_opening:
                 payload["seq"] = len(self._seen_seqs)
