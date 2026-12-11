@@ -3939,6 +3939,19 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             _observe_http(metrics, "/v1/turns", 503)
             return JSONResponse(content=_shutting_down_payload(), status_code=503)
         # 未启用鉴权时，请求体是**唯一**的身份来源，必须给
+        # **开关没开却带了 tools → 422，而不是 500。**
+        # 这是"请求不合法"，不是"服务端炸了"：让调用方一眼看出该开哪个开关，
+        # 而不是去翻 500 的日志。真正的执行面校验仍在 loop_factory（双保险）。
+        if getattr(body, "tools", None) is not None and not _truthy(
+                os.environ.get("AGENT_RUNTIME_DYNAMIC_TOOLS", "0")):
+            _observe_http(metrics, "/v1/turns", 422)
+            return JSONResponse(
+                content={"error": "validation_error", "status": 422,
+                         "detail": ("请求带了 tools，但 AGENT_RUNTIME_DYNAMIC_TOOLS 未开启"
+                                    "（默认关：按回合下发工具等于让调用方决定本进程执行什么代码）"),
+                         "fields": [{"field": "tools", "type": "not_enabled",
+                                     "message": "需要 AGENT_RUNTIME_DYNAMIC_TOOLS=1"}]},
+                status_code=422)
         missing = _missing_identity(body, _header_principal(request))
         nul = _nul_field(getattr(body, "goal", ""))
         if nul:
@@ -4434,6 +4447,15 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             _observe_http(metrics, "/v1/turns/stream", 422)
             return JSONResponse(content=_validation_payload(
                 request.url.path, missing), status_code=422)
+        if getattr(body, "tools", None) is not None and not _truthy(
+                os.environ.get("AGENT_RUNTIME_DYNAMIC_TOOLS", "0")):
+            _observe_http(metrics, "/v1/turns/stream", 422)
+            return JSONResponse(
+                content={"error": "validation_error", "status": 422,
+                         "detail": ("请求带了 tools，但 AGENT_RUNTIME_DYNAMIC_TOOLS 未开启"),
+                         "fields": [{"field": "tools", "type": "not_enabled",
+                                     "message": "需要 AGENT_RUNTIME_DYNAMIC_TOOLS=1"}]},
+                status_code=422)
         gateway_request = body.to_gateway_request()
         # 把超时中间件注入的取消信号透传给 Gateway（→ ExecCtx.cancel_event）。
         # 没有它，504 之后那一回合会继续跑完、继续烧 token。

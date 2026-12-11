@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -104,8 +105,10 @@ class DynamicToolsOff(_Base):
         """默认关：带了 tools 必须**明确失败**，不能静默忽略。"""
         c = self._client([("add", {"a": 1, "b": 2})])
         r = c.post("/v1/turns", json={"goal": "算", "principal": P, "tools": self.ADD})
-        self.assertGreaterEqual(r.status_code, 400, r.text)
-        self.assertFalse(r.json().get("ok", True))
+        # 422 而不是 500：这是"请求不合法（该开开关）"，不是"服务端炸了"
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(r.json()["error"], "validation_error")
+        self.assertIn("DYNAMIC_TOOLS", r.json()["detail"])
 
 
 class DynamicToolsOn(_Base):
@@ -172,3 +175,79 @@ class StreamLedger(_Base):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class LedgerParity(_Base):
+    """R2：sync 与 stream 的账本必须**同源**（不是两套拼装）。"""
+
+    env_patch = {"AGENT_RUNTIME_AUTH": "off", "AGENT_RUNTIME_DYNAMIC_TOOLS": "1"}
+
+    def _sync(self) -> dict:
+        c = self._client([("add", {"a": 1, "b": 2})])
+        return c.post("/v1/turns", json={"goal": "算", "principal": P,
+                                         "tools": self.ADD, "tool_state": {}}).json()
+
+    def _stream(self) -> dict:
+        c = self._client([("add", {"a": 1, "b": 2})])
+        events = []
+        with c.stream("POST", "/v1/turns/stream",
+                      json={"goal": "算", "principal": P, "tools": self.ADD,
+                            "tool_state": {}}) as r:
+            name = None
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                if line.startswith("event: "):
+                    name = line[7:].strip()
+                elif line.startswith("data: ") and name:
+                    events.append({"type": name, "data": json.loads(line[6:])})
+        return [e for e in events if e["type"] == "completed"][-1]["data"]
+
+    def test_usage_matches(self) -> None:
+        sync, stream = self._sync(), self._stream()
+        su, tu = sync["vertex"]["usage"], stream["usage"]
+        for key in ("input_tokens", "output_tokens", "total_tokens", "model"):
+            self.assertEqual(su.get(key), tu.get(key), f"{key} 不一致：{su} vs {tu}")
+
+    def test_budget_and_tool_calls_match(self) -> None:
+        sync, stream = self._sync(), self._stream()
+        self.assertEqual(sync["vertex"]["budget"]["tool_calls"]["used"],
+                         stream["budget"]["tool_calls"]["used"])
+        self.assertEqual(len(sync["vertex"]["tool_calls"]), len(stream["tool_calls"]))
+        self.assertEqual([r["tool"] for r in sync["vertex"]["tool_calls"]],
+                         [r["tool"] for r in stream["tool_calls"]])
+
+    def test_ledger_survives_cancel(self) -> None:
+        """取消的回合，`completed` 里仍要有账本 —— 否则"能取消"和"能计费"二选一。"""
+        import threading
+
+        c = self._client([("add", {"a": 1, "b": 2})])
+        events: list[dict] = []
+
+        def consume() -> None:
+            with c.stream("POST", "/v1/turns/stream",
+                          json={"goal": "算", "principal": P, "tools": self.ADD,
+                                "tool_state": {}}) as r:
+                name = None
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    if line.startswith("event: "):
+                        name = line[7:].strip()
+                    elif line.startswith("data: ") and name:
+                        events.append({"type": name, "data": json.loads(line[6:])})
+
+        t = threading.Thread(target=consume)
+        t.start()
+        deadline = time.time() + 5
+        while not getattr(c.app.state, "inflight", {}) and time.time() < deadline:
+            time.sleep(0.01)
+        ctx = next(iter(getattr(c.app.state, "inflight", {})), None)
+        if ctx:
+            c.post(f"/v1/turns/{ctx}/cancel", json={"principal": P})
+        t.join(15)
+        done = [e for e in events if e["type"] == "completed"]
+        self.assertTrue(done, "没有 completed 事件")
+        data = done[-1]["data"]
+        self.assertIn("usage", data, "取消后的账本丢了 usage")
+        self.assertIn("budget", data)
