@@ -4256,18 +4256,32 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             # 没有在途登记：要么从没跑过/已过期（404），要么**已经结束**（409）。
             # 区分它们靠 store：墓碑给 phase，可续跑的快照给 phase。
             phase_now, _reason = "", ""
+            owner = ""
             try:
-                from core.store import is_tombstone, load_checkpoint, load_tombstone_phase
+                from core.store import (is_tombstone, load_checkpoint,
+                                        load_tombstone_phase, load_tombstone_tenant)
                 store_obj = getattr(gateway, "store", None)
                 if store_obj is not None:
                     if is_tombstone(store_obj.load(ctx_id)):
                         phase_now = str(load_tombstone_phase(store_obj, ctx_id) or "DONE")
+                        owner = str(load_tombstone_tenant(store_obj, ctx_id) or "")
                     else:
                         snap = load_checkpoint(store_obj, ctx_id)
                         if snap is not None:
                             phase_now = str(getattr(snap, "phase", "") or "")
             except Exception:                     # noqa: BLE001 - 读不到按 404
                 phase_now = ""
+            # **跨租户在这一支也要挡住。**
+            # 早先只有"在途"分支查租户，于是对**已结束**的回合做跨租户取消会拿到
+            # 409 + 真实 phase —— 409 本身就等于承认"这个 ctx 存在"，
+            # 拿 id 批量试一遍就能探测别人的任务。与在途分支、resume 保持同一口径。
+            if tenant and owner and tenant != owner:
+                _observe_http(metrics, "/v1/turns/cancel", 404)
+                return JSONResponse(
+                    content={"cancelled": False, "ctx_id": ctx_id,
+                             "error": "ctx_not_found", "status": 404,
+                             "detail": "该回合不存在、已过期或无权访问"},
+                    status_code=404)
             if not phase_now:
                 _observe_http(metrics, "/v1/turns/cancel", 404)
                 return JSONResponse(
