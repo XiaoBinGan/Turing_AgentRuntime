@@ -22,11 +22,13 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import random
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -36,43 +38,84 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_RUN_DIR = os.environ.get("SOAK_RUN_DIR") or "/tmp/turing-soak-0.9.0"
 P = {"user_id": "u", "tenant": "acme", "roles": ["sre"],
      "scopes": ["runtime:run", "tool.read", "tool.write", "sandbox.run"]}
 Q = {"user_id": "v", "tenant": "globex", "roles": ["sre"],
      "scopes": ["runtime:run", "tool.read", "tool.write", "sandbox.run"]}
 
 
-def _post(port: int, path: str, body: dict, timeout: float = 30.0):
-    """POST 一次，返回 `(status, body, ms)`。
+_TLS = threading.local()
 
-    **异常顺序很关键**：`HTTPError` 是 `URLError` 的子类，先捕获父类会把所有
-    4xx/5xx 记成"连接失败" —— 第一版 soak 就是这样把 2,240 个正常的 409/429
-    报成网络故障，差点让我去怀疑 accept 队列。
+
+def _http_request(port: int, method: str, path: str, body: dict | None = None,
+                  timeout: float = 30.0):
+    """同线程复用一条 HTTP/1.1 keep-alive 连接。
+
+    48h 下 `urllib` 每请求新建连接会积累大量 TIME_WAIT；这里按线程持有一条
+    `HTTPConnection`，失败时关闭重连。返回 `(status, payload, ms)`；连接级异常
+    status=0（由 Stats 归到 restart_window，与 HTTP 4xx 分开）。
     """
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=json.dumps(body).encode(), method="POST",
-        headers={"content-type": "application/json"})
     t0 = time.perf_counter()
+    conn = getattr(_TLS, "conn", None)
+    if conn is None or getattr(conn, "soak_port", None) != port:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:                            # noqa: BLE001
+                pass
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn.soak_port = port
+        _TLS.conn = conn
+    data = json.dumps(body).encode() if body is not None else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-            return r.status, json.loads(raw or b"{}"), (time.perf_counter() - t0) * 1000
-    except urllib.error.HTTPError as exc:          # 先于 URLError（它是子类）
-        raw = exc.read()
+        conn.request(method, path, body=data,
+                     headers={"Content-Type": "application/json",
+                              "Connection": "keep-alive"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = int(resp.status)
+    except (OSError, http.client.HTTPException) as exc:
         try:
-            payload = json.loads(raw or b"{}")
-        except ValueError:
-            payload = {"raw": raw[:120].decode("utf-8", "replace")}
-        return exc.code, payload, (time.perf_counter() - t0) * 1000
-    except (TimeoutError, urllib.error.URLError, ConnectionError) as exc:
-        time.sleep(0.05)                            # 退避，别热循环
-        return 0, {"error": type(exc).__name__}, (time.perf_counter() - t0) * 1000
+            conn.close()
+        except Exception:                                # noqa: BLE001
+            pass
+        _TLS.conn = None
+        return 0, {"error": f"{type(exc).__name__}: {exc}"}, (
+            (time.perf_counter() - t0) * 1000)
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        payload = {"raw": raw[:120].decode("utf-8", "replace")}
+    return status, payload, (time.perf_counter() - t0) * 1000
+
+
+def _post(port: int, path: str, body: dict, timeout: float = 30.0):
+    """POST 一次，返回 `(status, body, ms)`。"""
+    return _http_request(port, "POST", path, body, timeout)
 
 
 def _get(port: int, path: str, timeout: float = 10.0):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
-        return json.loads(r.read() or b"{}")
+    # GET 是幂等的：复用连接被服务端空闲超时关掉（uvicorn keep-alive 默认 5 秒，
+    # 采样间隔 15 秒）时重试一次，避免每轮采样都记成 inflight=-1。
+    last_err = "connection failed"
+    for attempt in (0, 1):
+        status, payload, _ms = _http_request(port, "GET", path, None, timeout)
+        if status != 0:
+            if status != 200:
+                raise OSError(f"GET {path} -> HTTP {status}")
+            return payload
+        last_err = str(payload.get("error") or last_err)
+        conn = getattr(_TLS, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:                            # noqa: BLE001
+                pass
+        _TLS.conn = None
+        if attempt == 0:
+            continue
+    raise ConnectionError(last_err)
 
 
 def _rss_mb(pid: int) -> float:
@@ -135,6 +178,39 @@ def _throttle_preflight(port: int) -> bool:
             proc.kill()
 
 
+def _log_pump(proc: subprocess.Popen, log_path: str,
+              max_bytes: int = 16 * 1024 * 1024, backups: int = 3) -> None:
+    """把子进程 stdout 持续写入带轮转的文件（读线程避免管道写满阻塞）。"""
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+
+    def _run() -> None:
+        try:
+            fh = open(log_path, "a", encoding="utf-8", errors="replace")
+            size = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+            for line in proc.stdout:                     # type: ignore[union-attr]
+                b = len(line.encode("utf-8", "replace"))
+                if size + b > max_bytes and size > 0:
+                    fh.close()
+                    for i in range(backups, 0, -1):
+                        src = log_path if i == 1 else f"{log_path}.{i - 1}"
+                        dst = f"{log_path}.{i}"
+                        try:
+                            if os.path.exists(src):
+                                os.replace(src, dst)
+                        except OSError:
+                            pass
+                    fh = open(log_path, "w", encoding="utf-8", errors="replace")
+                    size = 0
+                fh.write(line)
+                fh.flush()
+                size += b
+            fh.close()
+        except Exception:                                # noqa: BLE001
+            pass
+
+    threading.Thread(target=_run, name="soak-log-pump", daemon=True).start()
+
+
 def _start(port: int, extra_env: dict) -> subprocess.Popen:
     env = dict(os.environ)
     env.update({
@@ -148,7 +224,7 @@ def _start(port: int, extra_env: dict) -> subprocess.Popen:
         "AGENT_RUNTIME_RATE_LIMIT": "1000000",
         "AGENT_RUNTIME_GOVERNANCE_QUOTA": "0",
         "AGENT_RUNTIME_DYNAMIC_TOOLS": "0",
-        "AGENT_RUNTIME_TOMBSTONE_TTL_S": "600",     # 让墓碑会被清，顺带验证清理线程
+        "AGENT_RUNTIME_TOMBSTONE_TTL_S": "120",     # 让墓碑会被清，顺带验证清理线程
         # 审批覆盖：scripted 夹具会先发一次 T2 sandbox_run 调用（只有 goal 含工具名时）
         "AGENT_RUNTIME_SCRIPTED_TOOL": "sandbox_run",
         "AGENT_RUNTIME_SCRIPTED_TOOL_ARGS": '{"argv": ["echo", "soak"]}',
@@ -162,10 +238,12 @@ def _start(port: int, extra_env: dict) -> subprocess.Popen:
     # **不能接 PIPE 不读**：服务端每个请求都写一行 JSON 日志，管道缓冲一满，
     # 子进程就阻塞在 write 上 —— 表现是"服务还活着但连不上"，会被误判成网络故障。
     # 第一版 soak 的 277 次 conn 失败就是这么来的。日志写文件，由人按需查看。
-    log_path = os.path.join("/tmp", f"soak-serve-{port}.log")
+    log_path = os.path.join(_RUN_DIR, f"server-{port}.log")
+    env["PYTHONUNBUFFERED"] = "1"
     proc = subprocess.Popen([sys.executable, "serve.py"], cwd=ROOT, env=env,
-                            stdout=open(log_path, "w"), stderr=subprocess.STDOUT,
-                            text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+    _log_pump(proc, log_path)
     deadline = time.time() + 40
     while time.time() < deadline:
         try:
@@ -278,6 +356,31 @@ def worker(port: int, st: Stats, stop: threading.Event, idx: int) -> None:
             st.add("burst", status, ms, expect=(200, 429))
 
 
+def _store_entries(path: str) -> int:
+    """Read total rows from the sqlite store (0.9.0 soak uses sqlite for bound check)."""
+    try:
+        conn = sqlite3.connect(path, timeout=1.0)
+        try:
+            return int(conn.execute("SELECT COUNT(*) FROM contexts").fetchone()[0])
+        finally:
+            conn.close()
+    except Exception:                                    # noqa: BLE001
+        return -1
+
+
+def _time_wait() -> int:
+    """Socket TIME_WAIT count (monitoring driver connection behavior)."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(["netstat", "-an", "-p", "tcp"],
+                                          text=True, timeout=5)
+        else:
+            out = subprocess.check_output(["ss", "-tan"], text=True, timeout=5)
+        return sum(1 for line in out.splitlines() if "TIME_WAIT" in line)
+    except Exception:                                    # noqa: BLE001
+        return -1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="混合负载 soak")
     ap.add_argument("--minutes", type=float, default=30)
@@ -287,16 +390,38 @@ def main() -> int:
                     help="在总时长的这个比例处重启一次（0=不重启）")
     ap.add_argument("--sample-s", type=float, default=15)
     ap.add_argument("--json", default="")
+    ap.add_argument("--run-dir", default="/tmp/turing-soak-0.9.0")
     ap.add_argument("--no-preflight", action="store_true",
                     help="跳过限流 preflight（调试用）")
     a = ap.parse_args()
 
+    global _RUN_DIR
+    _RUN_DIR = a.run_dir
+    os.makedirs(_RUN_DIR, exist_ok=True)
+    store_path = os.path.join(_RUN_DIR, "store.sqlite")
+    progress_path = os.path.join(_RUN_DIR, "progress.json")
+    samples_path = os.path.join(_RUN_DIR, "samples.jsonl")
+    # fresh store for a fresh run (never delete while a previous soak lives -
+    # callers should stop prior soak first)
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.remove(store_path + suffix)
+        except OSError:
+            pass
+    try:
+        open(samples_path, "w").close()
+    except OSError:
+        pass
+    store_env = {"AGENT_RUNTIME_STORE": "sqlite",
+                 "AGENT_RUNTIME_STORE_PATH": store_path}
+    started_epoch = time.time()
     duration = a.minutes * 60
+    planned_end_epoch = started_epoch + duration
     throttle_ok = True
     if not a.no_preflight:
         throttle_ok = _throttle_preflight(a.port + 1)
         print(f"[preflight] 限流 429 出现且服务存活: {throttle_ok}")
-    proc = _start(a.port, {})
+    proc = _start(a.port, store_env)
     pid = proc.pid
     st = Stats()
     stop = threading.Event()
@@ -308,19 +433,59 @@ def main() -> int:
     for t in threads:
         t.start()
     restarted = False
+    server_crashes = 0
+    final_inflight = -1
     try:
         while time.time() - t0 < duration:
             time.sleep(a.sample_s)
             inflight = -1
-            store_n = -1
             try:
                 info = _get(a.port, "/v1/info")
-                inflight = len(getattr(_ctx_of(a.port), "get", lambda *_: [])() or [])
+                inflight = int(info.get("inflight", -1))
             except Exception:                            # noqa: BLE001
                 pass
-            samples.append({"t": round(time.time() - t0, 1), "gen": 2 if restarted else 1,
-                            "rss_mb": _rss_mb(pid),
-                            "threads": _threads(pid), "inflight": inflight})
+            if proc.poll() is not None:
+                server_crashes += 1
+            sample = {"t": round(time.time() - t0, 1), "gen": 2 if restarted else 1,
+                      "rss_mb": _rss_mb(pid), "threads": _threads(pid),
+                      "inflight": inflight, "store_entries": _store_entries(store_path),
+                      "time_wait": _time_wait()}
+            samples.append(sample)
+            try:
+                with open(samples_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(sample, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+            with st.lock:
+                counts_snap = dict(st.counts)
+                errs_snap = dict(st.errors)
+            req_now = sum(counts_snap.values())
+            prog = {
+                "started_epoch": started_epoch, "planned_end_epoch": planned_end_epoch,
+                "elapsed_s": round(time.time() - t0, 1), "minutes_planned": a.minutes,
+                "requests": req_now, "errors": errs_snap,
+                "p95_ms_scripted_llm": st.p95(),
+                "coverage": {"approval_suspended": st.suspended,
+                             "approval_covered": st.suspended > 0,
+                             "cancel_reached": st.cancelled},
+                "last_sample": sample,
+                "completed": False,
+            }
+            try:
+                tmp = progress_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(prog, fh, ensure_ascii=False, indent=2)
+                os.replace(tmp, progress_path)
+            except OSError:
+                pass
+            print(json.dumps({"t": sample["t"], "requests": req_now,
+                              "errors": sum(errs_snap.values()),
+                              "rss_mb": sample["rss_mb"],
+                              "store_entries": sample["store_entries"],
+                              "inflight": sample["inflight"],
+                              "time_wait": sample["time_wait"],
+                              "approval_covered": st.suspended > 0},
+                             ensure_ascii=False), flush=True)
             if (not restarted and a.restart_at > 0
                     and time.time() - t0 >= duration * a.restart_at):
                 restarted = True
@@ -335,7 +500,7 @@ def main() -> int:
                     proc.kill()
                     proc.wait(timeout=10)
                 _wait_port_free(a.port)
-                proc = _start(a.port, {})
+                proc = _start(a.port, store_env)
                 pid = proc.pid
                 stop = threading.Event()
                 st.paused.clear()
@@ -348,6 +513,13 @@ def main() -> int:
         stop.set()
         for th in threads:
             th.join(10)
+        try:
+            if proc.poll() is None:
+                time.sleep(0.5)
+                info = _get(a.port, "/v1/info")
+                final_inflight = int(info.get("inflight", -1))
+        except Exception:                                # noqa: BLE001
+            final_inflight = -1
         proc.send_signal(signal.SIGTERM)
         try:
             proc.wait(timeout=15)
@@ -384,10 +556,19 @@ def main() -> int:
         "error_rate": round(err_total / total, 6) if total else 0.0,
         "restart_window_errors": restart_err,
         "rss_generation": last_gen,
+        "llm": "scripted",
+        "p95_ms_scripted_llm": st.p95(),
         "p95_ms": st.p95(),
         "rss_mb": {"first": rss[0] if rss else None, "last": rss[-1] if rss else None,
                    "growth": growth, "same_generation": True},
+        "store_entries": (lambda v: {"first": v[0], "last": v[-1], "max": max(v)})(
+            [x["store_entries"] for x in samples if x.get("store_entries", -1) > 0] or [-1]),
+        "time_wait_max": max([x["time_wait"] for x in samples] or [-1]),
+        "inflight_max": max([x["inflight"] for x in samples] or [-1]),
+        "final_inflight": final_inflight,
+        "server_crashes": server_crashes,
         "restarted": restarted,
+        "started_epoch": started_epoch, "planned_end_epoch": planned_end_epoch,
         "throttle_preflight": throttle_ok,
         "coverage": {"approval_suspended": st.suspended,
                      "cancel_reached": st.cancelled,
@@ -400,6 +581,13 @@ def main() -> int:
     if a.json:
         with open(a.json, "w", encoding="utf-8") as fh:
             json.dump(report, fh, ensure_ascii=False, indent=2)
+    try:
+        prog["completed"] = True
+        prog["report_path"] = a.json
+        with open(progress_path, "w", encoding="utf-8") as fh:
+            json.dump(prog, fh, ensure_ascii=False, indent=2)
+    except Exception:                                    # noqa: BLE001
+        pass
 
     failed = []
     if not throttle_ok:
@@ -409,8 +597,16 @@ def main() -> int:
     real_errors = {k: v for k, v in st.errors.items() if not k.endswith(":restart_window")}
     if real_errors:
         failed.append(f"非预期状态码 {real_errors}")
-    if growth > 60:
-        failed.append(f"RSS 增长 {growth}MB（>60MB 视为泄漏）")
+    if growth > 10:
+        failed.append(f"RSS 尾段中位数 − 中段中位数 = {growth}MB（>10MB 视为增长）")
+    if not st.suspended:
+        failed.append("approval_covered=false（审批路径没被覆盖）")
+    if final_inflight > 0:
+        failed.append(f"结束后 inflight={final_inflight}（未注销）")
+    if server_crashes > 0:
+        failed.append(f"server_crashes={server_crashes}")
+    if report["store_entries"]["max"] > 500000:
+        failed.append(f"store_entries max={report['store_entries']['max']} 超出 500000 阈值")
     if failed:
         print("\n❌ 判定失败：" + "；".join(failed))
         return 1

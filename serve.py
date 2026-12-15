@@ -4923,6 +4923,9 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             # 三道资源边界的**生效值**（都不是密钥，运维需要一眼看到"到底关了没有"）
             "hardening": dict(getattr(app.state, "hardening", {}) or {}),
             "signals": list(getattr(app.state, "signals", []) or []),
+            # 在途回合表的大小：soak 用它验证「请求结束后登记表归零」，
+            # 没有这个字段就只能在客户端猜（早先 soak 的 inflight 是假采样）。
+            "inflight": len(getattr(app.state, "inflight", {}) or {}),
             "shutting_down": bool(shutdown.is_shutting_down()),
         }, status_code=200)
 
