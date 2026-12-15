@@ -7,6 +7,23 @@
 
 ---
 
+## 0. 0.9.0 行为变化速查（先读）
+
+| 变化 | 旧行为 | 0.9.0 |
+|---|---|---|
+| 失败回合 | `ok:true` + HTTP 200 + `phase:FAILED` | `ok:false` + 稳定错误码 `turn_failed: <REASON>`；HTTP 仍 200（`UNRECOVERABLE` 仍 502） |
+| 坏 JSON | 422 + `fields[].field` 是字节偏移 | **400** `invalid_json` |
+| 跨租户 resume/cancel | 403 并回显归属租户 | **404** `ctx_not_found`（不泄露存在性） |
+| 动态工具 | 仅文档警告 | `AGENT_RUNTIME_DYNAMIC_TOOLS=1` **且未启鉴权 → 拒绝启动**（`StartupRefused`） |
+| 取消 | 无端点 | `POST /v1/turns/{ctx_id}/cancel`：协作式，200/409/404 |
+| 流式账本 | `completed` 无 usage | `completed` 带 `usage` / `budget` / `tool_calls`（与同步同源） |
+| 挂起快照 | 无 TTL | `AGENT_RUNTIME_PENDING_TTL_S` 可选清理（默认关；TTL 到期=作废） |
+| 逐次工具事件 | 只有计数 | `vertex.tool_calls` + SSE `step{kind:"tool"}` |
+
+详细契约：[`EXEC-API.md`](EXEC-API.md)。
+
+---
+
 ## 1. 实例不可用
 
 **告警**：`InstanceDown`
@@ -589,7 +606,7 @@ journalctl -u agent-runtime | grep tools.reload_failed
 
 | 能力 | 现状 |
 |---|---|
-| 分布式开关状态 | `agent_runtime_info{rate_limit_distributed="false",version="0.8.0"}` **已导出** |
+| 分布式开关状态 | `agent_runtime_info{rate_limit_distributed="false",version="0.9.0"}` **已导出** |
 | Workflow 堆积 | `agent_runtime_workflow_running` **已导出**（gauge，见上表 `WorkflowBacklog`） |
 
 ## 待补的观测能力

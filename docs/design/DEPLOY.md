@@ -54,9 +54,9 @@ curl -s -X POST localhost:8000/v1/turns \
 ```
   检查项               结果    详情
   ────────────────────────────────────────────────────────────────
-  1 /healthz 存活      PASS  status=alive version=0.8.0 uptime=2.871s pid=71703 …
+  1 /healthz 存活      PASS  status=alive version=0.9.0 uptime=2.871s pid=71703 …
   2 /readyz 就绪       PASS  ready=true store=MemoryStore kv=in-memory vector=memory
-  3 /v1/info 自述      PASS  version=0.8.0 py=3.14.3 store=MemoryStore kv=in-memory …
+  3 /v1/info 自述      PASS  version=0.9.0 py=3.14.3 store=MemoryStore kv=in-memory …
   4 /v1/turns 一轮     PASS  latency_ms=0.69 phase=DONE steps=1 audit=aud_1f9c3c3b0074 …
   5 /v1/turns/stream   PASS  HTTP 200 8 条事件 seq 0..7 单调递增｜accepted,started,step,…
   6 /metrics 指标      PASS  含 agent_runtime_up，2455 字节 / 24 个样本行
@@ -258,6 +258,8 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 | `AGENT_RUNTIME_SANDBOX_TOOL=1` | 命令执行沙箱 | 无（内置白名单） | `sandbox_run`（T2，需审批） |
 | `AGENT_RUNTIME_BLACKBOARD=1` | 多 agent 共享状态 | 有 Redis → 分布式，否则进程内 | `blackboard_read` |
 | `AGENT_RUNTIME_TOMBSTONE_TTL_S=604800` | 终态墓碑保留 7 天后自动清理（默认关） | `AGENT_RUNTIME_TOMBSTONE_SWEEP_S`（默认 3600） | — |
+| `AGENT_RUNTIME_PENDING_TTL_S=604800` | **可续跑快照**（挂起后没人 resume 的 `WAITING_USER`）保留 7 天后清理（默认关） | 同用 `AGENT_RUNTIME_TOMBSTONE_SWEEP_S` | — |
+| `AGENT_RUNTIME_SCRIPTED_TOOL=sandbox_run` | 测试夹具：scripted LLM 先发一次该工具调用（goal 含工具名时）——**仅测试/自测** | `AGENT_RUNTIME_SCRIPTED_TOOL_ARGS`（JSON） | — |
 
 ### 其余调优开关（都不改变默认行为）
 
@@ -284,6 +286,9 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 - `RESOURCES` / `KNOWLEDGE` 把外部内容暴露给模型，是权限面扩张
 - `SANDBOX_TOOL` 默认 **T2**，即"要人工审批才能执行" —— 这是刻意的
 - `BLACKBOARD` 在多副本下需要共享 KV 才有意义
+- `PENDING_TTL_S` 不设 = 挂起且没人续跑的回合快照**永久保留**。这是可续跑
+  数据，TTL 到了会被删 —— 那是"过期作废"的数据丢失，所以默认关、要显式开。
+  和墓碑不同：墓碑小（~264B）、可续跑快照是整个 Context，量大得多。
 - `TOMBSTONE_TTL_S` 不设 = **墓碑永久保留**。每块约 264 字节，不清不会坏，但目录里
   攒到几千个之后 `list_pending()` 会明显变慢（它要读 payload 判断终态，而墓碑本来
   就不可续跑）。生产建议设一个保留期（如 `604800` = 7 天）；清理只删墓碑，
@@ -355,7 +360,7 @@ AGENT_RUNTIME_DYNAMIC_TOOLS=1 ...        # 默认 0 = 关闭，带了 tools 直�
 | **替换而不是合并** | 给了 `tools` 就整体替换进程级工具表 —— 合并会让 A 任务的函数出现在 B 任务的 prompt 里，而 benchmark 分数正是"选对函数" |
 | **`factory` vs `handler`** | `handler` 是无状态函数（`module:fn`）；`factory` 先调 `make(tool_state)` 拿到实现，把任务状态关在闭包里 —— τ-bench 的订单/用户/商品靠它做到"一回合一份状态"，而不是进程级全局字典 |
 | **按回合隔离** | 工具集与状态都只活在这一轮：不进进程注册表、不跨 ctx、不跨租户 |
-| **等于执行调用方给的代码** | 所以默认关。开了这条，`/v1/turns` 的调用方可以决定本进程 import 并执行什么 —— 生产环境不要开，除非调用方就是你自己 |
+| **等于执行调用方给的代码** | 所以默认关；开 `DYNAMIC_TOOLS=1` 时必须启用鉴权（`API_KEYS`/`JWT`），否则**拒绝启动**（`StartupRefused`），不是只发警告 |开了这条，`/v1/turns` 的调用方可以决定本进程 import 并执行什么 —— 生产环境不要开，除非调用方就是你自己 |
 | **校验更严** | spec 的字段是白名单，多一个 `secrets`/`max_result_bytes` 直接拒（那是进程级策略，不该由请求改） |
 
 ### 逐次工具事件（同步与流式）
@@ -842,7 +847,7 @@ spec:
   terminationGracePeriodSeconds: 40
   containers:
     - name: agent-runtime
-      image: turing-agent-runtime:0.8.0
+      image: turing-agent-runtime:0.9.0
       command: [".venv/bin/python", "serve.py"]
       ports: [{name: http, containerPort: 8000}]
       envFrom:
@@ -1337,7 +1342,7 @@ grep -o '"event": "tools.loaded"[^}]*' <你的启动日志>   # 这才是权威
 #    备份的存在与否**决定回滚能不能做** —— 跨 envelope 版本时它只是唯一退路
 
 # ③ 记录当前版本与前缀，回滚时要对得上
-curl -s $BASE/metrics | grep agent_runtime_info   # {rate_limit_distributed="false",version="0.8.0"}
+curl -s $BASE/metrics | grep agent_runtime_info   # {rate_limit_distributed="false",version="0.9.0"}
 docker inspect --format '{{.Config.Image}}' <container>
 ```
 

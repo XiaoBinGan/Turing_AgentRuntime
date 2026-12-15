@@ -10,6 +10,51 @@ under **Breaking**, with a migration note.
 
 ---
 
+## [0.9.0] - 2026-12-15
+
+### Breaking / behaviour changes
+
+- **Failed turns now report `ok: false`.** A turn that ends `FAILED` (NO_PROGRESS /
+  MAX_STEPS / BUDGET at the Loop level) used to come back as `ok: true` with HTTP
+  200 and `phase: FAILED` — clients read budget exhaustion as success and workflow
+  nodes were recorded `done`. `ok` now follows `phase`/`partial`; bounded failures
+  stay HTTP 200 with a stable `turn_failed: <reason>` error, `UNRECOVERABLE` still
+  returns 502. Workflow node judgement looks at phase/term_reason/partial rather
+  than `ok` alone.
+- **Malformed JSON → 400 `invalid_json`** (was 422 with a byte-offset field name).
+- **Cross-tenant resume/cancel → 404** (`ctx_not_found`) — the old 403 body echoed
+  the owning tenant and leaked existence.
+- **`AGENT_RUNTIME_DYNAMIC_TOOLS=1` now requires authentication**: starting with
+  dynamic tools and `AUTH=off`/anonymous refuses startup (`StartupRefused`).
+  Per-turn toolsets let the caller decide what code the process imports and runs.
+- **Goal containing NUL bytes → 422**; malformed JSON is 400 as above.
+- Fixed factory (`app_factory`) path ignoring API keys / admin token, factory
+  SIGTERM drain never exiting, `workflow_id` vs `id` key mismatch, `/v1/tools`
+  collapsing three states into `count: 0`, `list_pending()` returning tombstones.
+
+### Added
+
+- **Dynamic per-turn toolsets**: `/v1/turns` accepts `tools` + `tool_state`
+  (`AGENT_RUNTIME_DYNAMIC_TOOLS=1`), `handler` or `factory` (factory closes over
+  the task state for stateful benchmark backends). Replaces the process tool
+  table for that turn; never merged or leaked across turns.
+- **Tool_state cross-turn contract (option a)**: the request's `tool_state` is
+  mutated in place by handlers and echoed back as `vertex.tool_state` (sync) /
+  `completed.tool_state` (stream); the runner carries it to the next turn.
+- **Per-call tool events**: `vertex.tool_calls` and SSE `step{kind:"tool"}` with
+  name / args preview (redacted) / ok / duration_ms / error_code.
+- **Cancel endpoint** `POST /v1/turns/{ctx_id}/cancel`: cooperative step-boundary
+  cancel, idempotent, 409 for finished turns (never reports `cancelled: true`),
+  404 for unknown or other-tenant contexts. Streaming turns are registered too.
+- **Stream ledger**: `completed` carries `usage` / `budget` / `tool_calls` from the
+  same vertex as sync.
+- **`AGENT_RUNTIME_PENDING_TTL_S`**: optional TTL for stranded `WAITING_USER`
+  snapshots (default off; pruning deletes resumable state so it is opt-in).
+- **`AGENT_RUNTIME_SCRIPTED_TOOL` / `_ARGS`**: scripted-LLM fixture that emits one
+  tool call (e.g. T2 `sandbox_run`) through the real dispatcher, for approval
+  coverage in soak tests; default off.
+- New docs: `docs/design/EXEC-API.md` (execution surface contract), `COMBINATIONS.md`.
+
 ## [0.8.0] - 2026-11-27
 
 Five modules were implemented, tested, and demonstrated — and never wired into
@@ -1321,6 +1366,7 @@ Four issues applied here:
 - `scripts/check_readme_facts.py`: compares README claims with the code so
   documentation cannot rot silently.
 
+[0.9.0]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.9.0
 [0.8.0]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.8.0
 [0.7.1]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.7.1
 [0.7.0]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.7.0

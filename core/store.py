@@ -700,14 +700,16 @@ class TombstoneSweeper:
       * 每轮打一条日志（`tombstones.swept`），清理数量是运维要看的事实。
     """
 
-    def __init__(self, store: Any, *, ttl_s: float, interval_s: float = 3600.0,
-                 logger: Any = None, clock: Any = None) -> None:
+    def __init__(self, store: Any, *, ttl_s: float = 0.0,
+                 interval_s: float = 3600.0, logger: Any = None,
+                 clock: Any = None, pending_ttl_s: float = 0.0) -> None:
         if store is None:
             raise ValueError("TombstoneSweeper 需要 store")
-        if float(ttl_s) <= 0:
-            raise ValueError("ttl_s 必须 > 0（要关就别构造它）")
+        if float(ttl_s) <= 0 and float(pending_ttl_s) <= 0:
+            raise ValueError("ttl_s / pending_ttl_s 至少一个必须 > 0（要关就别构造它）")
         self.store = store
         self.ttl_s = float(ttl_s)
+        self.pending_ttl_s = float(pending_ttl_s)
         self.interval_s = max(1.0, float(interval_s))
         self.logger = logger
         self._clock = clock or (lambda: time.time() * 1000.0)
@@ -718,16 +720,30 @@ class TombstoneSweeper:
 
     def sweep_once(self) -> int:
         """跑一轮。返回删除条数；异常吞掉但留痕（清理失败不该弄死服务）。"""
-        try:
-            n = prune_tombstones(self.store, older_than_s=self.ttl_s,
+        n = 0
+        if self.ttl_s > 0:
+            try:
+                n += prune_tombstones(self.store, older_than_s=self.ttl_s,
+                                      now_ms=self._clock())
+            except Exception as exc:          # noqa: BLE001
+                self._log("warn", "tombstones.sweep_failed",
+                          reason=f"{type(exc).__name__}: {exc}")
+        if self.pending_ttl_s > 0:
+            try:
+                p = prune_pending(self.store, older_than_s=self.pending_ttl_s,
                                   now_ms=self._clock())
-        except Exception as exc:              # noqa: BLE001
-            self._log("warn", "tombstones.sweep_failed",
-                      reason=f"{type(exc).__name__}: {exc}")
-            return 0
+            except Exception as exc:          # noqa: BLE001
+                self._log("warn", "pending.sweep_failed",
+                          reason=f"{type(exc).__name__}: {exc}")
+                p = 0
+            if p:
+                self._log("info", "pending.swept", removed=p,
+                          ttl_s=self.pending_ttl_s)
+            n += p
         self.sweeps += 1
         self.removed += n
-        if n:
+        if n and self.ttl_s > 0:
+            # 兼容既有日志契约：有删除就打一条 tombstones.swept
             self._log("info", "tombstones.swept", removed=n, ttl_s=self.ttl_s)
         return n
 
@@ -762,6 +778,63 @@ class TombstoneSweeper:
             getattr(self.logger, level)(event, **fields)
         except Exception:                     # noqa: BLE001 - 观测面 fail-open
             pass
+
+
+def prune_pending(store: Any, *, older_than_s: float = 0.0,
+                  now_ms: float | None = None) -> int:
+    """清掉**过期的可续跑快照**（WAITING_USER 等还没人处理的）。返回删除条数。
+
+    为什么要有它：挂起后一直没人 resume 的回合会在 store 里留下一份完整快照
+    （比墓碑大得多，且永远不删）。默认**不启用** —— 删可续跑快照是数据丢失，
+    只有部署方明确设 `AGENT_RUNTIME_PENDING_TTL_S` 才动它。
+
+    只删 `list_pending()` 里的（墓碑早被 `list_pending` 排除了；这里再判一次
+    是防御：别家 Store 的 `list_pending` 可能没过滤）。
+    """
+    now = now_ms if now_ms is not None else time.time() * 1000.0
+    removed = 0
+    try:
+        ids = list(store.list_pending())
+    except Exception:                   # noqa: BLE001
+        return 0
+    for ctx_id in ids:
+        try:
+            raw = store.load(ctx_id)
+        except Exception:               # noqa: BLE001
+            continue
+        if raw is None or is_tombstone(raw):
+            continue
+        if older_than_s > 0:
+            saved = _saved_at_of(store, ctx_id)
+            if not saved or (now - float(saved)) < older_than_s * 1000.0:
+                continue        # 读不到保存时间：不删（宁可留也不误删）
+        try:
+            if store.delete(ctx_id):
+                removed += 1
+        except Exception:               # noqa: BLE001
+            continue
+    return removed
+
+
+def load_tombstone_tenant(store: Any, ctx_id: str) -> str | None:
+    """墓碑记录的**归属租户**（没有记录返回 None）。
+
+    为什么需要它：`/cancel` 在"回合已结束"分支要回答 409，而 409 本身就泄露了
+    "这个 ctx 存在"。对**别的租户**来说那必须是 404 —— 否则拿 ctx_id 猜一轮
+    就能探测出别人的任务。墓碑里本来就存了 `principal.tenant`，不读白不读。
+    """
+    try:
+        raw = store.load(ctx_id)
+    except Exception:                   # noqa: BLE001 —— 读不到就当没有
+        return None
+    if not raw or not is_tombstone(raw):
+        return None
+    try:
+        data = json.loads(raw).get("data") or {}
+    except (TypeError, ValueError):
+        return None
+    tenant = str((data.get("principal") or {}).get("tenant") or "")
+    return tenant or None
 
 
 def prune_tombstones(store: Any, *, older_than_s: float = 0.0,

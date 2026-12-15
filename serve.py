@@ -276,7 +276,7 @@ __all__ = [
 ]
 
 #: 运行时自述里的版本号。不读 git、不 import 打包元数据：一个探针不该为此碰文件系统。
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 #: 服务名（进日志的 `service` 字段与 /v1/info）
 SERVICE_NAME = "agent-runtime"
@@ -2361,6 +2361,9 @@ async def _event_stream(gateway: Any, request: dict,
                     if str(data.get("term_reason") or "") == "UNRECOVERABLE":
                         data = {**data, "ok": False,
                                 "upstream_unavailable": True}
+                    # tool_state 跨轮契约（方案 a）：回传 handler 改过的 state
+                    if isinstance(request, Mapping) and request.get("_tool_state") is not None:
+                        data = {**data, "tool_state": request.get("_tool_state")}
                 # seq 原样带出（增量流靠它检测丢帧/断点）
                 yield sse_frame(kind, data, item.get("seq"))
     except (asyncio.CancelledError, GeneratorExit):
@@ -2593,7 +2596,8 @@ _ENV_ALLOWLIST = ("VECTOR_BACKEND", "VECTOR_DIM", "AGENT_RUNTIME_STORE",
                   "AGENT_RUNTIME_WORKFLOW_MAX", "AGENT_RUNTIME_WORKFLOW_WORKERS",
                   # 墓碑清理：TTL 决定"留多久"，运维要能一眼看到开没开
                   "AGENT_RUNTIME_TOMBSTONE_TTL_S",
-                  "AGENT_RUNTIME_TOMBSTONE_SWEEP_S")
+                  "AGENT_RUNTIME_TOMBSTONE_SWEEP_S",
+                  "AGENT_RUNTIME_PENDING_TTL_S")
 
 #: `/v1/info` 里自报"装没装"的第三方模块（可选依赖的可用性是部署事实）
 _MODULE_PROBES = ("fastapi", "uvicorn", "pydantic", "prometheus_client", "redis",
@@ -3640,23 +3644,32 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
     # 为什么要有它：`prune_tombstones()` 只是个函数，没人定时调就等于没有。
     # 每秒 20 回合的实例一周能攒 1200 万块墓碑，`FileStore.list_pending()` 会从
     # "扫目录"退化到"扫一小时" —— 而那正是 `/v1/contexts` 的底层调用。
+    # 另外挂起后**没人 resume** 的回合会在 store 里留一份完整快照（WAITING_USER），
+    # 比墓碑大得多而且永不清理 —— 第二个 TTL 专门管它：`AGENT_RUNTIME_PENDING_TTL_S`
+    # （默认关）。删可续跑快照是数据丢失，所以默认不动；开了就是部署方明确选择
+    # "过期未处理的挂起回合作废"。两个 TTL 任一 > 0 就起同一个扫描线程。
     _tombstone_sweeper = None
     try:
         _ttl_raw = str(os.environ.get("AGENT_RUNTIME_TOMBSTONE_TTL_S") or "0").strip()
         _ttl = float(_ttl_raw) if _ttl_raw else 0.0
-        if _ttl > 0:
+        _p_raw = str(os.environ.get("AGENT_RUNTIME_PENDING_TTL_S") or "0").strip()
+        _p_ttl = float(_p_raw) if _p_raw else 0.0
+        if _ttl < 0:
+            raise ValueError("AGENT_RUNTIME_TOMBSTONE_TTL_S 必须 >= 0")
+        if _p_ttl < 0:
+            raise ValueError("AGENT_RUNTIME_PENDING_TTL_S 必须 >= 0")
+        if _ttl > 0 or _p_ttl > 0:
             from core.store import TombstoneSweeper
             _sweep_raw = str(os.environ.get("AGENT_RUNTIME_TOMBSTONE_SWEEP_S")
                              or "3600").strip()
             _tombstone_sweeper = TombstoneSweeper(
                 getattr(gateway, "store", None), ttl_s=_ttl,
-                interval_s=float(_sweep_raw or 3600), logger=logger)
-        elif _ttl < 0:
-            raise ValueError("AGENT_RUNTIME_TOMBSTONE_TTL_S 必须 >= 0")
+                interval_s=float(_sweep_raw or 3600), logger=logger,
+                pending_ttl_s=_p_ttl)
     except Exception as exc:                     # noqa: BLE001
         # 配了却装不上 → 报错（静默不清理 = "以为会清"）。
         raise RuntimeError(
-            f"墓碑清理装配失败：{type(exc).__name__}: {exc}") from exc
+            f"墓碑/挂起快照清理装配失败：{type(exc).__name__}: {exc}") from exc
 
     # **工具表是三态，不是两态**：未配置（合法部署）/ 配置了但加载到 0 个
     # （YAML 写错、import 路径错）/ 配置了且有工具。早先 `/v1/tools` 只能
@@ -4010,6 +4023,7 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
         try:
             # Gateway 是同步的：丢线程池，别把事件循环钉住（否则 /healthz 一起超时）
             result = await asyncio.to_thread(gateway.handle, gateway_request)
+            _state_after = _TOOL_STATE.get()
         except Exception as exc:        # noqa: BLE001 - 出口永不 500 成 HTML
             _observe_http(metrics, "/v1/turns", 500)
             return JSONResponse(
@@ -4022,6 +4036,15 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             if _inflight is not None:
                 app.state.inflight.pop(_inflight.ctx_id, None)
             _TOOL_STATE.reset(_state_token)
+        # **tool_state 跨轮契约（方案 a）**：请求带的 tool_state 经工厂闭包被
+        # handler 就地修改；这里把它原样回传（`vertex.tool_state`），调用方在
+        # 下一轮把它带回 —— 服务端不存 state，不引入 TTL/多副本同步问题。
+        # 没带就什么都不加（不伪造空对象）。
+        if _state_after is not None:
+            try:
+                result.vertex["tool_state"] = _state_after
+            except Exception:                 # noqa: BLE001 - 观测面 fail-open
+                pass
         # **`session_id` 被忽略时说出来。**
         # 未装配会话层时它是静默无效的：上游以为"会话已承接"，直到发现模型
         # 没有历史。不返回 422（老客户端带 sessionId 重试不该被拒），但必须
@@ -5367,8 +5390,25 @@ def build_gateway_from_env(*, logger: Any = None,
                             output_guard=OutputGuard(), quota=_quota_guard)
 
     def _scripted(goal: str) -> Any:
-        """确定性回执。**不回显 goal**：服务自己的日志/响应不该成为注入回显通道。"""
-        return CallableLLM(lambda _i, _prompt: _final_answer(goal))
+        """确定性回执。**不回显 goal**：服务自己的日志/响应不该成为注入回显通道。
+
+        夹具模式（`AGENT_RUNTIME_SCRIPTED_TOOL`，默认关）：先发一次该工具的调用，
+        再回终答。**不是**模拟一个"会调工具的模型"—— 唯一用途是让 soak / 自测
+        能走真实的 disptacher 路径（risk_tier → 挂起 → 审批 → 执行 → 预算记账）。
+        工具名与参数都来自环境变量，不读 goal（goal 是用户输入，不该决定夹具）。
+        """
+        tool = str(e.get("AGENT_RUNTIME_SCRIPTED_TOOL") or "").strip()
+        if not tool:
+            return CallableLLM(lambda _i, _prompt: _final_answer(goal))
+        raw = str(e.get("AGENT_RUNTIME_SCRIPTED_TOOL_ARGS") or "").strip() or "{}"
+        try:
+            args = json.loads(raw)
+        except Exception as exc:               # noqa: BLE001
+            raise RuntimeError(
+                f"AGENT_RUNTIME_SCRIPTED_TOOL_ARGS 不是合法 JSON：{exc}") from exc
+        if not isinstance(args, dict):
+            raise RuntimeError("AGENT_RUNTIME_SCRIPTED_TOOL_ARGS 必须是 JSON 对象")
+        return _ScriptedToolLLM(goal, tool, args)
 
     def _real() -> Any:
         from adapters.openai_compat import from_env as _from_env
@@ -5871,6 +5911,49 @@ def build_gateway_from_env(*, logger: Any = None,
     return gateway
 
 
+class _ScriptedToolLLM:
+    """夹具 LLM：第一次 `complete` 发一条工具调用，之后回终答。
+
+    为什么不用现成的 `CallableLLM(lambda i, prompt: ...)`：需要看 `e.approvals`
+    —— 审批通过后 resume 走 `Loop.resume` → `_replay_pending` 执行挂起的调用 →
+    `_drive` 再次调 `complete`。若夹具此时又发同一条调用，就会再次挂起，永远
+    停在审批循环里。所以"该工具已获批（或已被拒绝）→ 直接回终答"。
+    """
+
+    model = "mock-1"
+
+    def __init__(self, goal: str, tool: str, args: dict) -> None:
+        self._goal = goal
+        self._tool = tool
+        self._args = dict(args)
+        self._calls = 0
+
+    def complete(self, prompt, tools, e):          # noqa: ANN001
+        from contracts import LLMResponse, NormalizedToolCall, Usage
+        if self._tool not in self._goal:
+            # 触发条件是 goal 里出现工具名：soak 里只有审批分支的 goal 带它，
+            # 其余回合保持原来的"直接终答"行为。
+            return _final_answer(self._goal)
+        my_hash = ""
+        try:
+            from contracts import args_hash
+            my_hash = args_hash(self._args)
+        except Exception:                    # noqa: BLE001
+            pass
+        try:
+            already = bool(e is not None and my_hash and e.approved(self._tool, my_hash))
+        except Exception:                    # noqa: BLE001
+            already = False
+        if already or "用户拒绝执行" in str(prompt[:4000] or "") or self._calls > 0:
+            return _final_answer(self._goal)
+        self._calls += 1
+        return LLMResponse(
+            text="",
+            tool_calls=(NormalizedToolCall(id="scripted_call_1", name=self._tool,
+                                           args=self._args),),
+            usage=Usage(), finish_reason="tool_calls")
+
+
 def _final_answer(goal: str) -> Any:
     """scripted LLM 的终答（惰性 import 契约类型，避免模块级耦合）。"""
     from contracts import LLMResponse, Usage
@@ -5986,6 +6069,16 @@ def create_app_from_env(env: Any = None, *,
 
     mode = resolve_auth_mode(env=env)
     authenticator: Authenticator | None = None
+    # **按回合下发工具 = 允许调用方让本进程 import 并执行指定代码**。
+    # 没有鉴权时这个能力对所有能访问本端口的人开放：请求体里带 tools 就能执行。
+    # 所以开后门锁：DYNAMIC_TOOLS=1 且鉴权未启用 → 启动即拒，而不是只在文档里警告。
+    if _truthy(env.get("AGENT_RUNTIME_DYNAMIC_TOOLS")) and mode != "enforced":
+        raise StartupRefused(
+            "AGENT_RUNTIME_DYNAMIC_TOOLS=1 需要启用鉴权（当前未启）：按回合下发工具"
+            "等于让调用方决定本进程执行什么代码。\n"
+            "  修复：设 AGENT_RUNTIME_API_KEYS 或 AGENT_RUNTIME_JWT_SECRET，"
+            "并且不要设 AGENT_RUNTIME_AUTH=off / AGENT_RUNTIME_ALLOW_ANONYMOUS=1。\n"
+            "  或者去掉 AGENT_RUNTIME_DYNAMIC_TOOLS（回到静态工具表）。")
     if mode == "enforced":
         authenticator = require_auth_config(env=env)   # 缺凭据 → StartupRefused
         try:
