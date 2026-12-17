@@ -53,7 +53,12 @@ under **Breaking**, with a migration note.
 - **`AGENT_RUNTIME_SCRIPTED_TOOL` / `_ARGS`**: scripted-LLM fixture that emits one
   tool call (e.g. T2 `sandbox_run`) through the real dispatcher, for approval
   coverage in soak tests; default off.
-- New docs: `docs/design/EXEC-API.md` (execution surface contract), `COMBINATIONS.md`.
+- **`/v1/info` operations fields**: `inflight` (in-flight turn registry size) and
+  `store_entries` (tombstones + resumable snapshots) for soak acceptance checks.
+- Soak harness: memory store by default (SQLite WAL checkpoint wrote 2.2 TB in 18h
+  during the previous 48h run), persistent run directory, rotating logs (16 MB × 3),
+  per-thread keep-alive connections, real `connection_error` vs `restart_window`
+  classification, and progress/sample files for mid-run inspection.
 
 ## [0.8.0] - 2026-11-27
 

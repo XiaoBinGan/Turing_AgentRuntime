@@ -576,6 +576,9 @@ class FakeRedisServer(socketserver.ThreadingTCPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    # 10 个线程同时建连；默认 listen backlog=5 在系统有负载时会拒掉后几个，
+    # 表现为 CAS 测试“有线程没写回结果”。加大 backlog 消除测试夹具的偶发失败。
+    request_queue_size = 128
 
     def __init__(self, data: _FakeData, port: int = 0) -> None:
         self.data = data

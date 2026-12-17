@@ -411,6 +411,37 @@ def result_payload(result: Any) -> dict:
     return {name: getattr(result, name, None) for name in _RESULT_FIELDS}
 
 
+def _store_entry_count(store: Any) -> int:
+    """Store 当前条目数（soak 的“条目有界”观测面；读不到返回 -1）。
+
+    MemoryStore 直接 `len(store)`；SQLiteStore 用 `stats()["total"]`；
+    FileStore 等退回 `len(list_all())`。采样只每 15 秒一次，不在请求路径上。
+    """
+    if store is None:
+        return -1
+    try:
+        return int(len(store))
+    except Exception:                                  # noqa: BLE001
+        pass
+    stats = getattr(store, "stats", None)
+    if callable(stats):
+        try:
+            info = stats()
+            if isinstance(info, Mapping):
+                for key in ("total", "entries"):
+                    if key in info:
+                        return int(info[key])
+        except Exception:                              # noqa: BLE001
+            pass
+    lister = getattr(store, "list_all", None)
+    if callable(lister):
+        try:
+            return len(lister())
+        except Exception:                              # noqa: BLE001
+            pass
+    return -1
+
+
 def _shutting_down_payload() -> dict:
     """关停期间拒绝请求时的 body。**形状与 TurnResult 一致** —— 客户端只写一套解析。"""
     return {"ok": False, "text": "", "phase": "", "term_reason": "", "task_id": "",
@@ -4926,6 +4957,8 @@ def create_app(*, gateway: Any = None, metrics: Any = None,
             # 在途回合表的大小：soak 用它验证「请求结束后登记表归零」，
             # 没有这个字段就只能在客户端猜（早先 soak 的 inflight 是假采样）。
             "inflight": len(getattr(app.state, "inflight", {}) or {}),
+            # Store 条目数（墓碑 + 可续跑快照）：memory store 也能看到“有界”。
+            "store_entries": _store_entry_count(getattr(gateway, "store", None)),
             "shutting_down": bool(shutdown.is_shutting_down()),
         }, status_code=200)
 

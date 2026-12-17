@@ -11,11 +11,14 @@
   * 跨租户：两个租户交替请求，验证**零跨租户数据可见**；
   * 并发：多线程同时打，验证 in-flight 表与指标不串。
 
-指标：RSS、线程数、in-flight 泄漏、ctx 泄漏（store 条目）、错误率、p95。
+指标：RSS、线程数、in-flight 泄漏、ctx 泄漏（store 条目，读 `/v1/info`）、
+错误率、p95、TIME_WAIT。**用 memory store**：SQLite WAL checkpoint 在高吞吐下会
+把磁盘写放大到 TB 级；需要持久化 store 时请另看对应 soak 配置。
 
 用法：
     .venv/bin/python scripts/soak_mixed.py --minutes 30 --workers 8
-    .venv/bin/python scripts/soak_mixed.py --minutes 2880 --json out.json   # 48h
+    .venv/bin/python scripts/soak_mixed.py --minutes 2880 --workers 8 \
+        --run-dir ~/Documents/tmp/turing-soak-results --json <run-dir>/result.json
 
 退出码：0 = 全部判定通过；1 = 有失败（分类见报告尾部）。
 """
@@ -28,7 +31,6 @@ import os
 import random
 import signal
 import socket
-import sqlite3
 import statistics
 import subprocess
 import sys
@@ -184,11 +186,26 @@ def _log_pump(proc: subprocess.Popen, log_path: str,
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
 
     def _run() -> None:
+        fh = None
+        size = 0
         try:
             fh = open(log_path, "a", encoding="utf-8", errors="replace")
             size = os.path.getsize(log_path) if os.path.exists(log_path) else 0
-            for line in proc.stdout:                     # type: ignore[union-attr]
-                b = len(line.encode("utf-8", "replace"))
+        except OSError:
+            fh = None
+        for line in proc.stdout:                         # type: ignore[union-attr]
+            b = len(line.encode("utf-8", "replace"))
+            if fh is None:
+                # 磁盘暂时不可写：继续从管道读并丢弃，绝不能停止读导致子进程
+                # 阻塞在 stdout.write 上（看起来像服务 hang）。
+                time.sleep(0.05)
+                try:
+                    fh = open(log_path, "a", encoding="utf-8", errors="replace")
+                    size = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+                except OSError:
+                    fh = None
+                continue
+            try:
                 if size + b > max_bytes and size > 0:
                     fh.close()
                     for i in range(backups, 0, -1):
@@ -204,8 +221,16 @@ def _log_pump(proc: subprocess.Popen, log_path: str,
                 fh.write(line)
                 fh.flush()
                 size += b
-            fh.close()
-        except Exception:                                # noqa: BLE001
+            except OSError:
+                try:
+                    fh.close()
+                except Exception:                        # noqa: BLE001
+                    pass
+                fh = None
+        try:
+            if fh is not None:
+                fh.close()
+        except OSError:
             pass
 
     threading.Thread(target=_run, name="soak-log-pump", daemon=True).start()
@@ -259,6 +284,11 @@ class Stats:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.paused = threading.Event()
+        # 连接失败分类：只有真实的重启/关停窗口内才算 restart_window；
+        # 其它时刻的 status==0 是 connection_error，必须计入失败（旧版一律
+        # 归到 restart_window，28k 次故障因此被藏成“预期”）。
+        self.restarting = threading.Event()
+        self.shutting_down = threading.Event()
         self.lat: list[float] = []
         self.errors: dict[str, int] = {}
         self.counts: dict[str, int] = {}
@@ -276,11 +306,17 @@ class Stats:
                 # 连接失败后**必须退避**：不退避会变成"失败→立刻重连"的热循环，
                 # 把 accept 队列打满，于是一个本可以恢复的抖动被放大成雪崩。
                 time.sleep(0.05)
-                # 重启窗口里的连接失败是**预期**的：进程正在退出/端口还没释放。
-                # 单独归类为 restart_window，不混进错误率 —— 否则"重启"这个
-                # 场景本身会把报告染红，等于没法用它验证重启。
-                key = f"{kind}:restart_window"
+                # 只有我们主动重启/关停的窗口内才算“预期连接失败”；
+                # 其它时刻一律 connection_error（非预期，会让 soak 失败）。
+                if self.restarting.is_set():
+                    key = f"{kind}:restart_window"
+                elif self.shutting_down.is_set():
+                    key = f"{kind}:shutdown_window"
+                else:
+                    key = f"{kind}:connection_error"
                 self.errors[key] = self.errors.get(key, 0) + 1
+                if key.endswith(":connection_error") and len(self.unexpected) < 20:
+                    self.unexpected.append(key)
                 return
             if status in expect:
                 self.lat.append(ms)
@@ -356,18 +392,6 @@ def worker(port: int, st: Stats, stop: threading.Event, idx: int) -> None:
             st.add("burst", status, ms, expect=(200, 429))
 
 
-def _store_entries(path: str) -> int:
-    """Read total rows from the sqlite store (0.9.0 soak uses sqlite for bound check)."""
-    try:
-        conn = sqlite3.connect(path, timeout=1.0)
-        try:
-            return int(conn.execute("SELECT COUNT(*) FROM contexts").fetchone()[0])
-        finally:
-            conn.close()
-    except Exception:                                    # noqa: BLE001
-        return -1
-
-
 def _time_wait() -> int:
     """Socket TIME_WAIT count (monitoring driver connection behavior)."""
     try:
@@ -390,7 +414,8 @@ def main() -> int:
                     help="在总时长的这个比例处重启一次（0=不重启）")
     ap.add_argument("--sample-s", type=float, default=15)
     ap.add_argument("--json", default="")
-    ap.add_argument("--run-dir", default="/tmp/turing-soak-0.9.0")
+    ap.add_argument("--run-dir", default=os.path.join(os.path.dirname(ROOT),
+                                                       "turing-soak-results"))
     ap.add_argument("--no-preflight", action="store_true",
                     help="跳过限流 preflight（调试用）")
     a = ap.parse_args()
@@ -398,22 +423,16 @@ def main() -> int:
     global _RUN_DIR
     _RUN_DIR = a.run_dir
     os.makedirs(_RUN_DIR, exist_ok=True)
-    store_path = os.path.join(_RUN_DIR, "store.sqlite")
     progress_path = os.path.join(_RUN_DIR, "progress.json")
     samples_path = os.path.join(_RUN_DIR, "samples.jsonl")
-    # fresh store for a fresh run (never delete while a previous soak lives -
-    # callers should stop prior soak first)
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            os.remove(store_path + suffix)
-        except OSError:
-            pass
     try:
         open(samples_path, "w").close()
     except OSError:
         pass
-    store_env = {"AGENT_RUNTIME_STORE": "sqlite",
-                 "AGENT_RUNTIME_STORE_PATH": store_path}
+    # **MemoryStore**：SQLite WAL checkpoint 在 48h 高吞吐下会把磁盘写放大到
+    # TB 级（实测 18h 2.2TB）。内存 store 没有磁盘写入；条目数从 /v1/info 的
+    # `store_entries` 读，配合 TOMBSTONE/PENDING TTL 观察是否有界。
+    store_env: dict = {}
     started_epoch = time.time()
     duration = a.minutes * 60
     planned_end_epoch = started_epoch + duration
@@ -439,16 +458,18 @@ def main() -> int:
         while time.time() - t0 < duration:
             time.sleep(a.sample_s)
             inflight = -1
+            store_n = -1
             try:
                 info = _get(a.port, "/v1/info")
                 inflight = int(info.get("inflight", -1))
+                store_n = int(info.get("store_entries", -1))
             except Exception:                            # noqa: BLE001
                 pass
             if proc.poll() is not None:
                 server_crashes += 1
             sample = {"t": round(time.time() - t0, 1), "gen": 2 if restarted else 1,
                       "rss_mb": _rss_mb(pid), "threads": _threads(pid),
-                      "inflight": inflight, "store_entries": _store_entries(store_path),
+                      "inflight": inflight, "store_entries": store_n,
                       "time_wait": _time_wait()}
             samples.append(sample)
             try:
@@ -478,21 +499,25 @@ def main() -> int:
                 os.replace(tmp, progress_path)
             except OSError:
                 pass
-            print(json.dumps({"t": sample["t"], "requests": req_now,
-                              "errors": sum(errs_snap.values()),
-                              "rss_mb": sample["rss_mb"],
-                              "store_entries": sample["store_entries"],
-                              "inflight": sample["inflight"],
-                              "time_wait": sample["time_wait"],
-                              "approval_covered": st.suspended > 0},
-                             ensure_ascii=False), flush=True)
+            try:
+                print(json.dumps({"t": sample["t"], "requests": req_now,
+                                  "errors": sum(errs_snap.values()),
+                                  "rss_mb": sample["rss_mb"],
+                                  "store_entries": sample["store_entries"],
+                                  "inflight": sample["inflight"],
+                                  "time_wait": sample["time_wait"],
+                                  "approval_covered": st.suspended > 0},
+                                 ensure_ascii=False), flush=True)
+            except OSError:
+                pass                    # 磁盘满时驱动也要活着，继续采样/收口
             if (not restarted and a.restart_at > 0
                     and time.time() - t0 >= duration * a.restart_at):
                 restarted = True
+                st.restarting.set()      # 从这里到新进程就绪之间的连接失败才算 restart_window
+                st.paused.set()          # 先暂停工作线程
                 stop.set()
-                st.paused.set()          # 先暂停工作线程，别把重启窗口记成缺陷
                 for th in threads:
-                    th.join(10)
+                    th.join(35)          # > HTTP timeout(30s)，别让旧线程拖到重启后
                 proc.send_signal(signal.SIGTERM)
                 try:
                     proc.wait(timeout=20)
@@ -509,10 +534,12 @@ def main() -> int:
                            for i in range(a.workers)]
                 for th in threads:
                     th.start()
+                st.restarting.clear()
     finally:
+        st.shutting_down.set()
         stop.set()
         for th in threads:
-            th.join(10)
+            th.join(35)
         try:
             if proc.poll() is None:
                 time.sleep(0.5)
@@ -545,6 +572,8 @@ def main() -> int:
         _ = head
     total = sum(st.counts.values())
     restart_err = sum(v for k, v in st.errors.items() if k.endswith(":restart_window"))
+    shutdown_err = sum(v for k, v in st.errors.items() if k.endswith(":shutdown_window"))
+    conn_err = sum(v for k, v in st.errors.items() if k.endswith(":connection_error"))
     err_total = sum(v for k, v in st.errors.items()
                     if not k.endswith(":restart_window"))
     report = {
@@ -554,7 +583,9 @@ def main() -> int:
         "by_kind": st.counts,
         "errors": st.errors,
         "error_rate": round(err_total / total, 6) if total else 0.0,
+        "connection_errors": conn_err,
         "restart_window_errors": restart_err,
+        "shutdown_window_errors": shutdown_err,
         "rss_generation": last_gen,
         "llm": "scripted",
         "p95_ms_scripted_llm": st.p95(),
@@ -594,9 +625,11 @@ def main() -> int:
         failed.append("限流 preflight 未通过（没看到 429 或服务倒了）")
     if st.cross_tenant_leaks:
         failed.append(f"跨租户可见 {st.cross_tenant_leaks} 次")
-    real_errors = {k: v for k, v in st.errors.items() if not k.endswith(":restart_window")}
+    real_errors = {k: v for k, v in st.errors.items()
+                   if not k.endswith(":restart_window")
+                   and not k.endswith(":shutdown_window")}
     if real_errors:
-        failed.append(f"非预期状态码 {real_errors}")
+        failed.append(f"非预期状态码/连接错误 {real_errors}")
     if growth > 10:
         failed.append(f"RSS 尾段中位数 − 中段中位数 = {growth}MB（>10MB 视为增长）")
     if not st.suspended:
