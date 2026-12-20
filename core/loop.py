@@ -524,15 +524,18 @@ class Loop:
     # ── 对外接口 ────────────────────────────────────────────
     def run(self, goal: str, ctx, e: ExecCtx) -> Result:
         """从零开始跑一个目标，直到 6 类终止条件之一命中。"""
-        with self._span("loop.run", {"goal_len": len(goal or ""), "task_id": e.task_id}):
-            self._seed(goal, ctx, e)
-            block = getattr(ctx, "bind_engine", None)
-            if callable(block):
-                try:
-                    block("loop")     # 与 DAG 互斥（两者都写 observations）
-                except Exception:      # noqa: BLE001 - 假 ctx 可能不支持
-                    pass
-            return self._drive(ctx, e)
+        try:
+            with self._span("loop.run", {"goal_len": len(goal or ""), "task_id": e.task_id}):
+                self._seed(goal, ctx, e)
+                block = getattr(ctx, "bind_engine", None)
+                if callable(block):
+                    try:
+                        block("loop")     # 与 DAG 互斥（两者都写 observations）
+                    except Exception:      # noqa: BLE001 - 假 ctx 可能不支持
+                        pass
+                return self._drive(ctx, e)
+        finally:
+            self._release_turn(e)
 
     def resume(self, ctx, e: ExecCtx, decision: bool, reason: str = "") -> Result:
         """从 ``WAITING_USER`` 恢复。
@@ -541,42 +544,54 @@ class Loop:
           被挂起的动作（以及当时还没轮到的后续调用），然后继续循环。
         - ``decision=False`` → 把拒绝原因写进 history，让 LLM 换方案，继续循环。
         """
-        with self._span("loop.resume", {"decision": bool(decision)}):
-            snap = ctx.snapshot()
-            pending = snap.get("pending_confirmation")
-            steps = self._steps(snap)
-            if not isinstance(pending, Mapping):
-                ctx.apply(Patch("append", "history", Owner.LOOP, {
-                    "role": "system", "step": steps,
-                    "text": "resume 被调用但没有 pending_confirmation，按普通续跑处理",
-                }))
-                return self._drive(ctx, e)
+        try:
+            with self._span("loop.resume", {"decision": bool(decision)}):
+                snap = ctx.snapshot()
+                pending = snap.get("pending_confirmation")
+                steps = self._steps(snap)
+                if not isinstance(pending, Mapping):
+                    ctx.apply(Patch("append", "history", Owner.LOOP, {
+                        "role": "system", "step": steps,
+                        "text": "resume 被调用但没有 pending_confirmation，按普通续跑处理",
+                    }))
+                    return self._drive(ctx, e)
 
-            tool = str(pending.get("tool") or "")
-            ahash = str(pending.get("args_hash") or args_hash(pending.get("args") or {}))
-            if decision:
-                if not e.approved(tool, ahash):
-                    e.approvals = tuple(e.approvals) + (
-                        Approval(tool=tool, args_hash=ahash, approved=True, approver="human"),
-                    )
-                note = f"用户批准执行 {tool}（args_hash={ahash}）"
-                if reason:
-                    note = f"{note}；理由：{reason}"
-                ctx.apply(Patch("append", "history", Owner.LOOP,
-                                {"role": "user", "step": steps, "text": note}))
-                ctx.apply(Patch("set", "pending_confirmation", Owner.LOOP, None))
-                ctx.apply(Patch("set", "phase", Owner.LOOP, Phase.EXECUTING))
-                replay = self._replay_pending(ctx, e, pending)
-                if replay is not None:
-                    return replay
-            else:
-                note = (f"用户拒绝执行 {tool}：{reason or '未说明'}。"
-                        f"请换一个不依赖该高风险动作的方案。")
-                ctx.apply(Patch("append", "history", Owner.LOOP,
-                                {"role": "user", "step": steps, "text": note}))
-                ctx.apply(Patch("set", "pending_confirmation", Owner.LOOP, None))
-                ctx.apply(Patch("set", "phase", Owner.LOOP, Phase.REPLANNING))
-            return self._drive(ctx, e)
+                tool = str(pending.get("tool") or "")
+                ahash = str(pending.get("args_hash") or args_hash(pending.get("args") or {}))
+                if decision:
+                    if not e.approved(tool, ahash):
+                        e.approvals = tuple(e.approvals) + (
+                            Approval(tool=tool, args_hash=ahash, approved=True, approver="human"),
+                        )
+                    note = f"用户批准执行 {tool}（args_hash={ahash}）"
+                    if reason:
+                        note = f"{note}；理由：{reason}"
+                    ctx.apply(Patch("append", "history", Owner.LOOP,
+                                    {"role": "user", "step": steps, "text": note}))
+                    ctx.apply(Patch("set", "pending_confirmation", Owner.LOOP, None))
+                    ctx.apply(Patch("set", "phase", Owner.LOOP, Phase.EXECUTING))
+                    replay = self._replay_pending(ctx, e, pending)
+                    if replay is not None:
+                        return replay
+                else:
+                    note = (f"用户拒绝执行 {tool}：{reason or '未说明'}。"
+                            f"请换一个不依赖该高风险动作的方案。")
+                    ctx.apply(Patch("append", "history", Owner.LOOP,
+                                    {"role": "user", "step": steps, "text": note}))
+                    ctx.apply(Patch("set", "pending_confirmation", Owner.LOOP, None))
+                    ctx.apply(Patch("set", "phase", Owner.LOOP, Phase.REPLANNING))
+                return self._drive(ctx, e)
+        finally:
+            self._release_turn(e)
+
+    def _release_turn(self, e: ExecCtx) -> None:
+        """回合结束（成功或异常）释放 per-turn 计数；观测面异常不反噬主流程。"""
+        fn = getattr(self._dispatcher, "release_turn", None)
+        if callable(fn):
+            try:
+                fn(str(getattr(e, "turn_id", "") or ""))
+            except Exception:                                  # noqa: BLE001
+                pass
 
     # ── 初始化 ──────────────────────────────────────────────
     def _seed(self, goal: str, ctx, e: ExecCtx) -> None:

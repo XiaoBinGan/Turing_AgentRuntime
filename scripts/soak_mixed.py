@@ -38,9 +38,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _RUN_DIR = os.environ.get("SOAK_RUN_DIR") or "/tmp/turing-soak-0.9.0"
+#: 延迟样本保留上限（滚动窗口）。之前存全部 1.5 亿个样本 → 驱动 RSS 十几 GB，
+#: 且每 15s 在锁内 sort 全量列表，卡住 8 个 worker 导致 keep-alive 超时。
+LAT_WINDOW = 200_000
 P = {"user_id": "u", "tenant": "acme", "roles": ["sre"],
      "scopes": ["runtime:run", "tool.read", "tool.write", "sandbox.run"]}
 Q = {"user_id": "v", "tenant": "globex", "roles": ["sre"],
@@ -289,7 +293,7 @@ class Stats:
         # 归到 restart_window，28k 次故障因此被藏成“预期”）。
         self.restarting = threading.Event()
         self.shutting_down = threading.Event()
-        self.lat: list[float] = []
+        self.lat: deque[float] = deque(maxlen=LAT_WINDOW)
         self.errors: dict[str, int] = {}
         self.counts: dict[str, int] = {}
         self.cross_tenant_leaks = 0
@@ -300,12 +304,13 @@ class Stats:
         self.cancelled = 0
 
     def add(self, kind: str, status: int, ms: float, *, expect=(200,)) -> None:
+        # 连接失败后必须在**锁外**退避：放锁内会让一个 worker 的退避堵住
+        # 其它 7 个 worker（吞吐下降、连接空闲拉长），把一次抖动放大成雪崩。
+        if status == 0:
+            time.sleep(0.05)
         with self.lock:
             self.counts[kind] = self.counts.get(kind, 0) + 1
             if status == 0:
-                # 连接失败后**必须退避**：不退避会变成"失败→立刻重连"的热循环，
-                # 把 accept 队列打满，于是一个本可以恢复的抖动被放大成雪崩。
-                time.sleep(0.05)
                 # 只有我们主动重启/关停的窗口内才算“预期连接失败”；
                 # 其它时刻一律 connection_error（非预期，会让 soak 失败）。
                 if self.restarting.is_set():
@@ -327,11 +332,15 @@ class Stats:
                     self.unexpected.append(key)
 
     def p95(self) -> float:
+        # 锁内只做快照（200k 元素的 list 拷贝是毫秒级），排序在锁外：
+        # 早先在锁内 sorted(全部 38M) 耗时 >5s，所有 worker 卡在 add() 上，
+        # 服务端 idle keep-alive 5s 超时关连接 → 每个采样周期固定 8 条 connection_error。
         with self.lock:
             if not self.lat:
                 return 0.0
-            s = sorted(self.lat)
-            return round(s[min(len(s) - 1, int(len(s) * 0.95))], 1)
+            snapshot = list(self.lat)
+        s = sorted(snapshot)
+        return round(s[min(len(s) - 1, int(len(s) * 0.95))], 1)
 
 
 def worker(port: int, st: Stats, stop: threading.Event, idx: int) -> None:

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import concurrent.futures as _futures
 import contextlib
+from collections import deque
 import json
 import os
 import re
@@ -473,6 +474,13 @@ class Dispatcher:
     """
 
     CACHE_LIMIT = 256
+    #: 内存里保留的 trace/denied 明细上限（stats() 的总计数单独累加，不受截断影响）。
+    #: 早先这两个是无限 list：Dispatcher 是进程级共享的，长跑服务里每次工具调用都
+    #: append 一条，48h soak 实测涨到 GB 级（2026-12-17 事故）。
+    TRACE_LOG_LIMIT = 4096
+    DENIED_LOG_LIMIT = 4096
+    #: 未释放的 turn 计数表兜底上限（正常由 release_turn 清理；这里防接线失误）。
+    TURN_CALLS_LIMIT = 4096
 
     def __init__(
         self,
@@ -494,7 +502,8 @@ class Dispatcher:
         self.tracer = tracer
         self.artifact_dir = artifact_dir
         self._cache: dict[tuple[str, str, str], ToolResult] = {}
-        self._turn_calls: dict[tuple[str, str], int] = {}
+        #: turn_id → {tool_name: used}；按 turn 释放（O(1) pop）而不是无限复合键。
+        self._turn_calls: dict[str, dict[str, int]] = {}
         #: **记账锁**：并行调用（`Loop(parallel_tools=True)`）下，多个线程会同时
         #: 碰这三处可变状态 —— 幂等缓存、按 turn 的调用计数、以及 ExecCtx 的预算计数器。
         #:
@@ -506,8 +515,11 @@ class Dispatcher:
         #:
         #: 锁**只保护记账**，不包住 handler 执行（否则并行退化成串行）。
         self._lock = threading.RLock()
-        self.denied_log: list[dict] = []      # 对应上下文里的 denied_log（Owner.DISPATCHER）
-        self.trace_log: list[dict] = []       # 无 tracer 时的轻量审计
+        self.denied_log: deque[dict] = deque(maxlen=self.DENIED_LOG_LIMIT)
+        self.trace_log: deque[dict] = deque(maxlen=self.TRACE_LOG_LIMIT)
+        #: 累计计数（bounded 日志只保留最近窗口，stats() 的 calls/kinds 仍报总数）
+        self._trace_total = 0
+        self._trace_kinds: dict[str, int] = {}
 
     # ── 对外入口 ────────────────────────────────────────────────
     def capabilities(self) -> frozenset[str]:
@@ -536,6 +548,8 @@ class Dispatcher:
             self.trace_log.append({"tool": str(name), "args_hash": "", "kind": outcome.kind,
                                    "reason": outcome.reason,
                                    "duration_ms": round(now_ms() - t0, 3)})
+            self._trace_total += 1
+            self._trace_kinds[outcome.kind] = self._trace_kinds.get(outcome.kind, 0) + 1
             return outcome
         try:
             with self._span("tool.invoke", {"tool": name, "args_hash": digest,
@@ -547,6 +561,8 @@ class Dispatcher:
             "tool": name, "args_hash": digest, "kind": outcome.kind,
             "reason": outcome.reason, "duration_ms": round(now_ms() - t0, 3),
         })
+        self._trace_total += 1
+        self._trace_kinds[outcome.kind] = self._trace_kinds.get(outcome.kind, 0) + 1
         if outcome.kind in ("denied", "needs_confirmation"):
             self.denied_log.append({"tool": name, "args_hash": digest,
                                     "kind": outcome.kind, "reason": outcome.reason,
@@ -620,14 +636,17 @@ class Dispatcher:
             #
             # 防"烧钱"是另一道闸（⑧ 预算）的职责：缓存命中不占预算。
             # 两道闸各管一件事，不合并。
-            turn_key = (e.turn_id, name)
-            used = self._turn_calls.get(turn_key, 0)
+            while len(self._turn_calls) >= self.TURN_CALLS_LIMIT:
+                # 兜底：接线失误（Loop 忘了 release）时也不无限涨。淘汰最老 turn。
+                self._turn_calls.pop(next(iter(self._turn_calls)), None)
+            per_turn = self._turn_calls.setdefault(e.turn_id, {})
+            used = int(per_turn.get(name, 0))
             limit = int(manifest.per_turn_limit)
             if limit > 0 and used >= limit:
                 return ToolOutcome.denied(
                     f"rate limit: {name} called {used}x in turn {e.turn_id} "
                     f"(per_turn_limit={limit}；含幂等缓存命中)")
-            self._turn_calls[turn_key] = used + 1
+            per_turn[name] = used + 1
 
             # ⑦ 幂等缓存：命中就返回，**不占预算**（没有真执行）
             #
@@ -654,7 +673,7 @@ class Dispatcher:
             over = e.budget.exhausted()
             if over:
                 e.budget.tool_calls_used -= 1      # 回滚：被预算拒的调用不计数
-                self._turn_calls[turn_key] = used  # 回滚：没执行也不算"调过"
+                per_turn[name] = used              # 回滚：没执行也不算"调过"
                 return ToolOutcome.failed(f"budget exhausted: {over}")
 
         # ⑨ Secret 注入
@@ -673,7 +692,7 @@ class Dispatcher:
             if missing:
                 with self._lock:                   # 回滚也是记账，必须原子
                     e.budget.tool_calls_used -= 1
-                    self._turn_calls[turn_key] = used
+                    per_turn[name] = used
                 return ToolOutcome.failed(
                     f"missing secret(s) for {name}: {', '.join(missing)}")
             call_args = dict(args)
@@ -728,6 +747,17 @@ class Dispatcher:
         return ToolOutcome.ok(result)
 
     # ── 辅助 ────────────────────────────────────────────────────
+    def release_turn(self, turn_id: str) -> None:
+        """清理一个已结束 turn 的 per_turn 限流计数（Loop 在 finally 里调用）。
+
+        这是进程级 Dispatcher 共享时的必需步骤：`_turn_calls` 若只增不减，
+        每回合一个新 `turn_id` 就永久留下一条记录（48h soak 的 GB 级泄漏之一）。
+        """
+        if not turn_id:
+            return
+        with self._lock:
+            self._turn_calls.pop(str(turn_id), None)
+
     def _remember(self, key: tuple[str, str, str], result: ToolResult) -> None:
         if len(self._cache) >= self.CACHE_LIMIT:
             self._cache.pop(next(iter(self._cache)), None)
@@ -774,10 +804,8 @@ class Dispatcher:
 
     # ── 观测 ────────────────────────────────────────────────────
     def stats(self) -> dict:
-        kinds: dict[str, int] = {}
-        for rec in self.trace_log:
-            kinds[rec["kind"]] = kinds.get(rec["kind"], 0) + 1
-        return {"calls": len(self.trace_log), "kinds": kinds,
+        """累计 calls/kinds（日志窗口有界，但 totals 不丢）+ 当前缓存/产物数。"""
+        return {"calls": int(self._trace_total), "kinds": dict(self._trace_kinds),
                 "cache_entries": len(self._cache),
                 "artifacts": len(self.normalizer.artifacts)}
 

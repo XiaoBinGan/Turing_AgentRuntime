@@ -60,6 +60,17 @@ under **Breaking**, with a migration note.
   per-thread keep-alive connections, real `connection_error` vs `restart_window`
   classification, and progress/sample files for mid-run inspection.
 
+### Fixed
+
+- **Dispatcher long-run leak**: `trace_log` / `denied_log` are bounded deques
+  (4096; `stats()` keeps cumulative `calls` / `kinds`) and per-turn limit counters
+  are released via `Dispatcher.release_turn(turn_id)` from `Loop.run`/`Loop.resume`
+  `finally` (with a 4096-turn safety cap). The 48h soak had 9.19M approval turns
+  and this process-shared Dispatcher leaked multiple GB; 182 modules / 2470 tests.
+- Soak driver keeps only a bounded latency window (200k samples) and sorts the
+  p95 snapshot outside the lock, so it no longer stalls the 8 worker threads long
+  enough for keep-alive idle close (the source of 37,908 false connection errors).
+
 ## [0.8.0] - 2026-11-27
 
 Five modules were implemented, tested, and demonstrated — and never wired into
