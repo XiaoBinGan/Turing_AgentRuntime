@@ -384,3 +384,32 @@ class CancelStates(_Base):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class CrossTenantCancelIsNotFoundEverywhere(_Base):
+    """跨租户取消：**在途**与**已结束**两种状态都必须 404。
+
+    早先只挡了在途那支。对已结束的回合做跨租户取消会拿到 409 + 真实 phase ——
+    而 409 本身就等于承认"这个 ctx 存在"，拿 id 批量试就能探测别人的任务
+    （soak 驱动就是靠这个撞出来的：`cancel_cross:409`）。
+    """
+
+    calls: list[tuple[str, dict]] = []
+
+    def test_finished_turn_other_tenant_is_404(self) -> None:
+        body = self.client.post("/v1/turns",
+                                json={"goal": "纯文本", "principal": P}).json()
+        ctx = body["vertex"]["ctx_id"]
+        r = self.client.post(f"/v1/turns/{ctx}/cancel", json={"principal": OTHER})
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["error"], "ctx_not_found")
+        self.assertNotIn("acme", r.text, "响应对其他租户泄露了归属租户")
+
+    def test_owner_still_gets_409(self) -> None:
+        """同一回合，**归属租户**自己取消仍应拿到 409 + 真实 phase。"""
+        body = self.client.post("/v1/turns",
+                                json={"goal": "纯文本", "principal": P}).json()
+        ctx = body["vertex"]["ctx_id"]
+        r = self.client.post(f"/v1/turns/{ctx}/cancel", json={"principal": P})
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["phase"], "DONE")

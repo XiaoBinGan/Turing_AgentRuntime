@@ -36,8 +36,79 @@ jobs:
       - name: Install full deps
         run: pip install -r requirements.txt
 
+      - name: Prepare NLTK data (private dir)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import shutil
+
+          import nltk
+          from nltk.data import find
+
+          dest = pathlib.Path(os.environ["RUNNER_TEMP"]) / "nltk_data"
+          dest.mkdir(parents=True, exist_ok=True)
+          for pkg in ("stopwords", "punkt_tab"):
+              try:
+                  nltk.download(pkg, download_dir=str(dest), quiet=True)
+              except Exception as exc:
+                  print(f"nltk.download({pkg}) failed: {exc}")
+
+          def ready() -> bool:
+              for resource in ("corpora/stopwords", "tokenizers/punkt_tab"):
+                  try:
+                      find(resource, paths=[str(dest)])
+                  except LookupError:
+                      return False
+              return True
+
+          if not ready():
+              # Offline fallback: llama-index-core bundles both resources under
+              # _static/nltk_cache, but its installed location is group-writable
+              # on hosted runners and NLTK 3.10 refuses to load from it. Copy just
+              # the data into our private RUNNER_TEMP directory.
+              import llama_index.core
+
+              src = pathlib.Path(llama_index.core.__file__).parent / "_static" / "nltk_cache"
+              if src.is_dir():
+                  for name in ("corpora", "tokenizers"):
+                      sub = src / name
+                      if sub.exists():
+                          shutil.copytree(sub, dest / name, dirs_exist_ok=True)
+
+          # NLTK 3.10's safe loader rejects paths writable by other accounts.
+          for root, dirs, files in os.walk(dest):
+              os.chmod(root, 0o700)
+              for name in dirs:
+                  os.chmod(os.path.join(root, name), 0o700)
+              for name in files:
+                  os.chmod(os.path.join(root, name), 0o600)
+
+          if not ready():
+              raise SystemExit("NLTK data unavailable (need stopwords + punkt_tab)")
+          print("NLTK data ready:", dest)
+          PY
+          echo "NLTK_DATA=$RUNNER_TEMP/nltk_data" >> "$GITHUB_ENV"
+
       - name: Unit and integration tests
-        run: python -m unittest discover -s tests -t . -v 2>&1 | tail -40
+        shell: bash
+        run: |
+          python -m unittest discover -s tests -t . -v > /tmp/unit.log 2>&1 || status=$?
+          tail -40 /tmp/unit.log
+          if [ "${status:-0}" -ne 0 ]; then
+            echo "--- ERROR / FAIL headers ---"
+            grep -nE "^(ERROR|FAIL):" /tmp/unit.log || true
+            exit "$status"
+          fi
+
+      - name: Upload full unit log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-log-${{ matrix.python-version }}
+          path: /tmp/unit.log
+          if-no-files-found: ignore
 
       - name: Contract self-consistency
         run: python -m unittest tests.test_spi_contracts tests.test_architecture -v
