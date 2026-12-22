@@ -1,0 +1,126 @@
+{
+  "minutes": 2880.0,
+  "workers": 8,
+  "requests": 154757690,
+  "by_kind": {
+    "turn": 27584795,
+    "xturn": 7968356,
+    "cancel_cross": 7967267,
+    "cancel_base": 44134591,
+    "cancel_after_done": 44120705,
+    "burst": 9193764,
+    "approve_start": 9192392,
+    "approve_resume": 4595820
+  },
+  "errors": {
+    "cancel_after_done:connection_error": 12855,
+    "approve_start:connection_error": 1250,
+    "cancel_base:connection_error": 13880,
+    "approve_resume:connection_error": 1408,
+    "cancel_cross:connection_error": 2282,
+    "xturn:connection_error": 1089,
+    "turn:connection_error": 3806,
+    "burst:connection_error": 1338,
+    "cancel_cross:restart_window": 1,
+    "burst:restart_window": 1,
+    "cancel_base:restart_window": 1,
+    "cancel_after_done:restart_window": 2,
+    "approve_resume:restart_window": 1,
+    "cancel_base:shutdown_window": 5,
+    "cancel_after_done:shutdown_window": 2,
+    "approve_start:shutdown_window": 1
+  },
+  "error_rate": 0.000245,
+  "connection_errors": 37908,
+  "restart_window_errors": 6,
+  "shutdown_window_errors": 8,
+  "rss_generation": 2,
+  "llm": "scripted",
+  "p95_ms_scripted_llm": 12.4,
+  "p95_ms": 12.4,
+  "rss_mb": {
+    "first": 243.0,
+    "last": 231.8,
+    "growth": 0.0,
+    "same_generation": true
+  },
+  "store_entries": {
+    "first": 23395,
+    "last": 54403,
+    "max": 180225
+  },
+  "time_wait_max": 0,
+  "inflight_max": 8,
+  "final_inflight": 0,
+  "server_crashes": 0,
+  "restarted": true,
+  "started_epoch": 1797501685.110239,
+  "planned_end_epoch": 1797674485.110239,
+  "throttle_preflight": true,
+  "coverage": {
+    "approval_suspended": 9191141,
+    "cancel_reached": 44107846,
+    "approval_covered": true
+  },
+  "cross_tenant_leaks": 0,
+  "unexpected": [
+    "cancel_after_done:connection_error",
+    "cancel_after_done:connection_error",
+    "cancel_after_done:connection_error",
+    "approve_start:connection_error",
+    "cancel_after_done:connection_error",
+    "cancel_base:connection_error",
+    "cancel_base:connection_error",
+    "approve_resume:connection_error",
+    "cancel_after_done:connection_error",
+    "cancel_base:connection_error",
+    "cancel_base:connection_error",
+    "cancel_after_done:connection_error",
+    "cancel_after_done:connection_error",
+    "cancel_base:connection_error",
+    "cancel_base:connection_error",
+    "cancel_base:connection_error",
+    "cancel_base:connection_error",
+    "cancel_base:connection_error",
+    "cancel_after_done:connection_error",
+    "cancel_base:connection_error"
+  ],
+  "samples": [
+    {
+      "t": 172687.3,
+      "gen": 2,
+      "rss_mb": 1475.3,
+      "threads": 13,
+      "inflight": 5,
+      "store_entries": 45966,
+      "time_wait": 0
+    },
+    {
+      "t": 172728.9,
+      "gen": 2,
+      "rss_mb": 240.5,
+      "threads": 13,
+      "inflight": 5,
+      "store_entries": 45991,
+      "time_wait": 0
+    },
+    {
+      "t": 172770.5,
+      "gen": 2,
+      "rss_mb": 231.2,
+      "threads": 13,
+      "inflight": 5,
+      "store_entries": 56569,
+      "time_wait": 0
+    },
+    {
+      "t": 172813.6,
+      "gen": 2,
+      "rss_mb": 231.8,
+      "threads": 13,
+      "inflight": 2,
+      "store_entries": 54403,
+      "time_wait": 0
+    }
+  ]
+}

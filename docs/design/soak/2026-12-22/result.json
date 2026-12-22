@@ -1,0 +1,88 @@
+{
+  "minutes": 2880.0,
+  "workers": 8,
+  "requests": 259355114,
+  "by_kind": {
+    "turn": 46213307,
+    "burst": 15406862,
+    "cancel_base": 73952284,
+    "cancel_after_done": 73952284,
+    "approve_start": 15412488,
+    "approve_resume": 7706485,
+    "xturn": 13355702,
+    "cancel_cross": 13355702
+  },
+  "errors": {},
+  "error_rate": 0.0,
+  "connection_errors": 0,
+  "restart_window_errors": 0,
+  "shutdown_window_errors": 0,
+  "rss_generation": 2,
+  "llm": "scripted",
+  "p95_ms_scripted_llm": 12.6,
+  "p95_ms": 12.6,
+  "rss_mb": {
+    "first": 210.9,
+    "last": 303.6,
+    "growth": 0.0,
+    "same_generation": true
+  },
+  "store_entries": {
+    "first": 21078,
+    "last": 132727,
+    "max": 170181
+  },
+  "time_wait_max": 0,
+  "inflight_max": 8,
+  "final_inflight": 0,
+  "server_crashes": 0,
+  "restarted": true,
+  "started_epoch": 1797754266.01471,
+  "planned_end_epoch": 1797927066.01471,
+  "throttle_preflight": true,
+  "coverage": {
+    "approval_suspended": 15412488,
+    "cancel_reached": 73952284,
+    "approval_covered": true
+  },
+  "cross_tenant_leaks": 0,
+  "unexpected": [],
+  "samples": [
+    {
+      "t": 172764.3,
+      "gen": 2,
+      "rss_mb": 298.2,
+      "threads": 14,
+      "inflight": 4,
+      "store_entries": 130506,
+      "time_wait": 0
+    },
+    {
+      "t": 172779.4,
+      "gen": 2,
+      "rss_mb": 300.5,
+      "threads": 14,
+      "inflight": 2,
+      "store_entries": 132516,
+      "time_wait": 0
+    },
+    {
+      "t": 172794.5,
+      "gen": 2,
+      "rss_mb": 301.9,
+      "threads": 14,
+      "inflight": 2,
+      "store_entries": 132410,
+      "time_wait": 0
+    },
+    {
+      "t": 172809.6,
+      "gen": 2,
+      "rss_mb": 303.6,
+      "threads": 14,
+      "inflight": 4,
+      "store_entries": 132727,
+      "time_wait": 0
+    }
+  ]
+}

@@ -142,6 +142,7 @@ footer a{color:var(--fg2)}
     <nav>
       <a href="#why">设计</a>
       <a href="#arch">架构</a>
+      <a href="#release">0.9.0</a>
       <a href="#verify">验证</a>
       <a href="#origin">由来</a>
       <a href="#start">快速开始</a>
@@ -171,9 +172,13 @@ footer a{color:var(--fg2)}
       <div class="stat"><div class="n">76k</div><div class="l">行代码</div></div>
       <div class="stat"><div class="n">2470</div><div class="l">测试用例</div></div>
       <div class="stat"><div class="n">11</div><div class="l">端到端场景</div></div>
-      <div class="stat"><div class="n">12h</div><div class="l">长稳 / 1480 万请求</div></div>
+      <div class="stat" title="259,355,114 请求 · errors {} · 跨租户 0 · gen=2 重启 · RSS growth 0.0 · p95 12.6ms（scripted LLM）"><div class="n">48h</div><div class="l">长稳 / 2.59 亿请求 · 0 错误</div></div>
       <div class="stat"><div class="n">15</div><div class="l">冻结契约</div></div>
     </div>
+    <p style="font-size:12px;color:var(--fg3);margin-top:10px">
+      48h soak 口径：scripted LLM · MemoryStore · 本机（243 不可达）· 含 24h 重启；
+      第一轮失败与修复记录见 <a href="#verify">验证区</a>。p95 12.6ms 不是真实模型延迟。
+    </p>
   </div>
 </div>
 
@@ -289,6 +294,53 @@ footer a{color:var(--fg2)}
   </div>
 </section>
 
+<section id="release">
+  <div class="wrap">
+    <h2>0.9.0 新能力</h2>
+    <p class="sub">
+      执行面（benchmark / 多轮任务）的几个契约变更；完整字段与状态码见
+      <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/EXEC-API.md">EXEC-API</a>
+      与 <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/CHANGELOG.md">CHANGELOG</a>。
+    </p>
+    <div class="grid g2">
+      <div class="card">
+        <div class="num">01</div>
+        <h3>动态按回合工具集</h3>
+        <p>开启 <code>AGENT_RUNTIME_DYNAMIC_TOOLS=1</code> 后，<code>/v1/turns</code> 接受
+        <code>tools</code>（与 <code>tool_state</code>）：该回合整体替换进程级工具表，不合并、不跨回合泄漏；
+        开启该能力必须启用鉴权，否则启动即 <code>StartupRefused</code>。</p>
+      </div>
+      <div class="card">
+        <div class="num">02</div>
+        <h3>tool_state 跨轮回传</h3>
+        <p>请求里的 <code>tool_state</code> 由 handler 就地修改，响应在
+        <code>vertex.tool_state</code>（同步）/ <code>completed.tool_state</code>（流）回传；
+        调用方下一轮带回，服务端不持久化。默认请求体上限 1 MiB，大状态需裁剪或调大
+        <code>AGENT_RUNTIME_MAX_BODY_BYTES</code>。</p>
+      </div>
+      <div class="card">
+        <div class="num">03</div>
+        <h3>取消端点</h3>
+        <p><code>POST /v1/turns/{ctx_id}/cancel</code>：协作式、在下一个步骤边界生效；在跑 200 /
+        已结束 409（不伪造 <code>cancelled=true</code>）/ 未知或跨租户 404；流式回合同样登记。</p>
+      </div>
+      <div class="card">
+        <div class="num">04</div>
+        <h3>逐次工具事件</h3>
+        <p><code>vertex.tool_calls</code> 与 SSE <code>step{kind:"tool"}</code> 给出
+        <code>tool / args_preview / ok / duration_ms / error_code</code>；参数摘要 120 字符截断并打码，
+        同步响应最多 50 条。</p>
+      </div>
+      <div class="card">
+        <div class="num">05</div>
+        <h3>流式账本</h3>
+        <p>流式 <code>completed</code> 携带 <code>usage</code> / <code>budget</code> /
+        <code>tool_calls</code>，与同步响应来自同一份 <code>vertex</code> 账本。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section id="verify">
   <div class="wrap">
     <h2>验证了什么，没验证什么</h2>
@@ -320,9 +372,11 @@ footer a{color:var(--fg2)}
             <tr><td>SLO / 告警</td><td><span class="tag ok">9 条规则 promtool 通过</span></td></tr>
             <tr><td>值班手册</td><td><span class="tag ok">9 类告警处置</span></td></tr>
             <tr><td>故障演练</td><td><span class="tag ok">6 项姿态验证</span></td></tr>
-            <tr><td>长稳压测</td><td><span class="tag ok">150min / 103.6 万请求 / p99 101.8ms</span></td></tr>
-            <tr><td>12 小时长稳</td><td><span class="tag ok">1481 万请求 / RSS 183→174MB / p99 50ms</span></td></tr>
-            <tr><td>12 小时长稳（c=32 / sqlite）</td><td><span class="tag ok">1233 万请求 / RSS 185→175MB / 落盘 0 增长</span></td></tr>
+            <tr><td>长稳压测（旧版本）</td><td><span class="tag ok">150min / 103.6 万请求 / p99 101.8ms</span></td></tr>
+            <tr><td>12 小时长稳（旧版本）</td><td><span class="tag ok">1481 万请求 / RSS 183→174MB / p99 50ms</span></td></tr>
+            <tr><td>12 小时长稳（c=32 / sqlite，旧版本）</td><td><span class="tag ok">1233 万请求 / RSS 185→175MB / 落盘 0 增长</span></td></tr>
+            <tr><td>48h soak · 第 1 轮（修复前）</td><td><span class="tag no">154,757,690 请求 / connection_errors 37,908 → 判定失败</span></td></tr>
+            <tr><td>48h soak · 第 2 轮（2026-12-22）</td><td><span class="tag ok">259,355,114 请求 / 0 错误 / 跨租户 0 / gen=2 重启 / RSS growth 0.0 / p95 12.6ms（scripted LLM）</span></td></tr>
             <tr><td>真实 LLM 延迟</td><td><span class="tag ok">三组上游：云端 2.7s / T4 4.3s / 4090 27B 4.7s</span></td></tr>
             <tr><td>推理模型思维链</td><td><span class="tag ok">默认剥离，9 个用例覆盖</span></td></tr>
             <tr><td>工具调用兼容</td><td><span class="tag ok">qwen3_xml / hermes / OpenAI 三种缓存字段</span></td></tr>
@@ -341,12 +395,19 @@ footer a{color:var(--fg2)}
         <h3>未验证</h3>
         <table style="margin-top:12px">
           <tbody>
-            <tr><td>长稳 24 小时</td><td><span class="tag part">12 小时已跑满；24 小时量级没跑</span></td></tr>
+            <tr><td>更长时长 / 真模型 48h</td><td><span class="tag part">48h 已跑满（含 24h 重启）；&gt;48h 与真模型 48h 未跑</span></td></tr>
           </tbody>
         </table>
         <p style="margin-top:16px">
-          引擎与运维面都已建成。8 worker 曲线、p99 随 worker 数、150 分钟与 12 小时长稳
-          都已在 64 核池上补齐；剩下的这一项是「还没跑这么久」，不是「测了不通过」。
+          48h soak 已跑满（含 24h 重启，scripted LLM / MemoryStore / 本机，243 不可达）。
+          第一轮 154,757,690 请求因 <code>connection_errors=37,908</code> 判定失败：
+          soak 驱动自己把全量延迟放在 <code>Stats.lat</code> 里，每 15s 锁内排序卡住 8 个 worker，
+          超过服务端 keep-alive 空闲超时后集中重连报错。修复了
+          <strong>Dispatcher 无界容器</strong>（<code>trace_log</code> / <code>denied_log</code> /
+          <code>_turn_calls</code>）与 <strong>soak 驱动</strong>（延迟窗口 <code>deque(maxlen=200_000)</code>、
+          <code>p95()</code> 锁外排序、连接失败退避 <code>sleep</code> 移出锁）。
+          第二轮 259,355,114 请求、<code>errors {}</code> 通过。p95 是 scripted LLM 口径，不是真实模型延迟。
+          两轮原始结果见 <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/soak/2026-12-22/README.md">2026-12-22 长稳证据页</a>。
         </p>
       </div>
     </div>
@@ -427,7 +488,8 @@ AGENT_RUNTIME_STORE_PATH=<span class="s">/data/runtime.db</span></pre>
       <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/SPI.md">SPI 文档</a> ·
       <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/DEPLOY.md">部署手册</a> ·
       <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/CAPACITY.md">容量基线</a> ·
-      <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/soak/2026-11-28/README.md">长稳原始数据</a> ·
+      <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/soak/2026-12-22/README.md">48h 长稳原始数据（2026-12-22）</a> ·
+      <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/docs/design/soak/2026-11-28/README.md">12h 长稳（旧版本）</a> ·
       <a href="https://github.com/XiaoBinGan/Turing_AgentRuntime/blob/main/LICENSE">Apache-2.0</a>
     </div>
     <div class="flag">Runtime owns the shape. Application owns the content.</div>
