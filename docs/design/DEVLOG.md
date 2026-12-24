@@ -195,7 +195,7 @@
 | 并发安全（gateway / resources / blackboard 加锁） | ✅ | 同上 | `test_concurrency.py` 17 例（含 4 条负向对照） |
 | 真实持久化（WAL + 事务 + 按租户查询） | ✅ | `core/sqlite_store.py` | `test_sqlite_store.py` 70 例 |
 | 真实语义召回（Embedding SPI + 降级记账） | ✅ | `adapters/embeddings.py` `plane/semantic.py` | `test_embeddings.py` 55 例；真实网关 hit@1 1/5→4/5 |
-| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 46 例；本机真跑 docker |
+| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 49 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 87 例）；本机真跑 docker |
 | 多模型 token 标定 | ✅ | `builder.TokenProfile.tool_overhead_fixed` | 4 模型实测：中文高估 1.44~1.57x、tools 开销 51~274 |
 
 ## 完工判据
