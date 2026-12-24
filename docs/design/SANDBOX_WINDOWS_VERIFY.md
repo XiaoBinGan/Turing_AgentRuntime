@@ -1,0 +1,167 @@
+# 沙箱后端 Windows / WSL2 实测（2026-12-25）
+
+基线：`main` @ `f1fb96f2ef5a20083558d4a7e11ea1dca1e37c7f`。
+所有数字来自本次实际执行；没有 Docker / nsjail 的机器不会复现下面这些真实执行结果。
+
+## 环境
+
+| 项 | 值 |
+|---|---|
+| Windows | Windows 11 专业版，版本 `10.0.26300.0`；PowerShell `5.1.26100.9818` |
+| Docker Desktop | `4.47.0 (206054)`；Docker Engine / Client `28.4.0`，API `1.51`；containerd `1.7.27`，runc `1.2.5` |
+| Docker 镜像 | `python:3.11-alpine`，ID `sha256:0d95aae90526657ded576825fc782a346e8d3adad0fc93968e36513a2caadeeb`，amd64 |
+| WSL | `3.0.5.0`；默认 WSL2；Ubuntu `22.04.5 LTS`；内核 `6.18.58.1-microsoft-standard-WSL2` |
+| Windows Python | 3.12.11，仓库内 `.venv` |
+| WSL Python | 仓库 `.venv` 为 3.12.13（uv 安装）；`nsjail` 探针用系统 Python 3.10.12 |
+| nsjail | `google/nsjail` commit `d86985bdfbf28669d56418ca09d99d994df70885`，安装到 `/usr/local/bin/nsjail` |
+
+环境备注：
+
+- 初始 Docker Desktop 未启动，且 `python:3.11-alpine` 不在本地；启动后从可达镜像站
+  `docker.m.daocloud.io/library/python:3.11-alpine` 拉取并 `docker tag` 成本地
+  `python:3.11-alpine`。
+- 宿主 WinHTTP 代理原为已失效的 `127.0.0.1:7890`，Docker Desktop 通过它访问
+  registry 时报 `connectex: No connection could be made`；本次在 Windows 侧执行了
+  `netsh winhttp reset proxy`（原值保存在本地 `docker-winhttp-proxy-before.txt`）。
+- nsjail 按题目给的依赖与 `make -j` 编译时，因 Ubuntu 22.04 的
+  `/usr/include/linux/sched.h` 缺少 `PR_SCHED_CORE_SCOPE_THREAD_GROUP` 宏而失败：
+  `contain.cc:176: error: 'PR_SCHED_CORE_SCOPE_THREAD_GROUP' was not declared in this scope`。
+  追加 `USER_DEFINES=-DPR_SCHED_CORE_SCOPE_THREAD_GROUP=1` 后编译成功。
+
+## 基线测试
+
+| 环境 | 沙箱三件套 | 全量 / verify.sh |
+|---|---|---|
+| WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
+| WSL2 Ubuntu（改动后） | `Ran 92 tests ... OK (skipped=1)` | `verify.sh`：`Ran 2475 tests`，10 道门禁全绿 |
+| Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
+| Windows 原生（改动后） | `Ran 92 tests`：18 failures / 12 errors / 2 skipped | `Ran 2475 tests`：33 failures / 88 errors / 5 skipped |
+
+Windows 原生失败来自测试本身使用 POSIX 语义（`echo` 外部命令、`/bin/echo`、`sleep`、
+`/tmp`、POSIX 进程组等），不是本次 Docker 超时改动引入；Docker 后端自身的 18 个
+单测在 Windows 上为 17 OK + 1 skipped（真实 Docker 用例默认用环境变量开启）。
+`skipped=1` 是 `TURING_DOCKER_E2E=1` 才执行的真实 Docker 超时用例；WSL Ubuntu
+没有挂载 Docker socket，因此默认跳过。
+
+## 可用性与 rlimits
+
+`available()` / `reason` 为后端实例实际返回值：
+
+| 平台 | SubprocessBackend | DockerBackend | NsjailBackend | NullBackend |
+|---|---|---|---|---|
+| macOS 0.9.0（任务提供） | true / `process` | true / `container` | false（无 Linux namespace/seccomp） | false / `none` |
+| Windows 最终 | true / `process` | true / `container` | false / `kernel`（not found in PATH） | false / `none` |
+| WSL2 最终 | true / `process` | false / `container`（`Cannot connect to the Docker daemon at unix:///var/run/docker.sock`） | true / `kernel` | false / `none` |
+
+Windows 最终 `reason`：
+
+- subprocess：`always available（无外部依赖，但没有命名空间隔离）`
+- docker：`docker info ok（C:\Program Files\Docker\Docker\resources\bin\docker.EXE）`
+- nsjail：`not found in PATH`
+- null：`null backend 永远不可用：任何 run 都抛 SandboxUnavailable`
+
+Windows 初始状态下 Docker daemon 未启动，`docker version` 报
+`open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`；
+启动 Docker Desktop 并准备镜像后 Docker 才变为 true。WSL2 中 nsjail 初始未安装，
+编译安装后变为 true。
+
+`enforceable_rlimits()` 实际探测：
+
+| 平台 | RLIMIT_CPU | RLIMIT_CORE | RLIMIT_AS | RLIMIT_DATA |
+|---|---|---|---|---|
+| macOS 0.9.0（任务提供/模块文档） | true | true | false | false |
+| Windows 最终 | false | false | false | false |
+| WSL2 最终 | true | true | true | true |
+
+Windows 没有 `resource` 模块，因此四项均为 false；WSL2 的真实子进程内四项都能
+`setrlimit` 成功。
+
+## Windows Docker Desktop 真实执行
+
+公共 host argv 模板（每次 run 实际都由这一模板展开；`cidfile` / `name` 每次唯一）：
+
+```text
+["docker", "run", "--rm",
+ "--cidfile", "C:\\Users\\Alben\\AppData\\Local\\Temp\\turing-docker-<tmp>\\container.cid",
+ "--name", "turing-sbx-<12hex>",
+ "--network=none", "--memory=<mem>", "--cpus=1",
+ "-v", "C:\\Users\\Alben\\AppData\\Local\\Temp\\turing-sandbox-probe-7um84ry2:/work",
+ "-w", "/work", "python:3.11-alpine", <容器内 argv...>]
+```
+
+| 场景 | cidfile tmp / name / mem | 容器内 argv | exit | stdout | stderr | 耗时（duration_ms；例外用外层 wall） |
+|---|---|---|---|---|---|---|
+| echo | `turing-docker-ffanf5_j` / `turing-sbx-e1f0600dc9e5` / `512m` | `["echo","hello"]` | 0 | `hello\n` | `""` | 276.788 |
+| 非白名单 `sh` | 未构造/未启动 | `["sh","-c","id"]` | — | — | `PermissionError: executable 不在白名单: 'sh'` | 0.0（外层） |
+| 元字符 | 未构造/未启动 | `["echo","hi;id"]` | — | — | `PermissionError: argv[1] 含 shell 元字符 [';']: 'hi;id'` | 0.0（外层） |
+| timeout | `turing-docker-2lxuf5_4` / `turing-sbx-3b8afbc63b4d` / `512m` | `["python3","-c","__import__('time').sleep(30)"]` | — | partial `""` | partial `""`；抛 `SandboxTimeout` | 1141.0（外层） |
+| max_output_bytes=64 | `turing-docker-epm3hi_0` / `turing-sbx-6632619807b3` / `512m` | `["python3","-c","print('x'*500)"]` | 0 | 64 个 `x`，`truncated=true` | `""` | 236.252 |
+| cwd 读宿主文件 | `turing-docker-rl41fu0d` / `turing-sbx-97b2be735dc3` / `512m` | `["cat","probe.txt"]` | 0 | `host-file-via-cwd\n` | `""` | 214.047 |
+| `--network=none` | `turing-docker-zqps8u_4` / `turing-sbx-9ee8ff36dcb2` / `512m` | `python3 -c` 连接 `1.1.1.1:80` | 1 | `""` | `OSError: [Errno 101] Network unreachable`（含 traceback） | 324.87 |
+| cgroup 限制 | `turing-docker-tieg6rbv` / `turing-sbx-317782d392b6` / `512m` | 读 `memory.max` / `cpu.max` | 0 | `536870912 100000 100000\n` | `""` | 246.118 |
+| OOM（64m 分配 128MiB） | `turing-docker-1bclz5ik` / `turing-sbx-372b789bd7db` / `64m` | `python3 -c` 分配并触碰 128MiB | 137 | `""` | `""` | 377.342 |
+
+超时路径的清理记录（与上表 timeout 同一场）：
+
+```text
+docker kill 8c8b8ea4105bf5da43b2f11dad2268c796e450bd6e4ef261ed6d9bc039068387  -> exit 0
+docker rm -f 8c8b8ea4105bf5da43b2f11dad2268c796e450bd6e4ef261ed6d9bc039068387 -> exit 0
+  stderr: Error response from daemon: No such container: 8c8b8ea4...
+```
+
+`--rm` 在 `docker kill` 之后已自动删除容器，所以 `rm -f` 返回“无此容器”；随后
+`docker ps -aq --filter name=^turing-sbx-...$` 输出为空，`docker inspect <name>`
+退出 1（`No such object`）。该场没有留下孤儿容器。同一次真实 Docker 超时用例
+（`TURING_DOCKER_E2E=1`，`test_sandbox_backends.TestDockerBackend.test_11i...`）
+在 Windows 上 `Ran 1 test ... OK`，耗时 1.805s。
+
+## WSL2 nsjail 真实执行
+
+环境：Ubuntu 22.04.5 LTS / 内核 `6.18.58.1-microsoft-standard-WSL2`，`/usr/local/bin/nsjail`，
+默认用户 `uid=1000(alben)`；`user.max_user_namespaces=337817`；
+`kernel.unprivileged_userns_clone` 与 `kernel.apparmor_restrict_unprivileged_userns`
+两个 sysctl 文件在本内核下不存在。`libseccomp.so.2` 允许加载 filter：`seccomp_load`
+返回 0。
+
+| 场景 | 身份 | available / run | exit | stdout | stderr | 耗时 |
+|---|---|---|---|---|---|---|
+| echo | uid 1000 | true；run 成功 | 0 | `ok\n` | `""` | 11.069 ms（result） |
+| echo | uid 0（sudo） | true；run 成功 | 0 | `ok\n` | nsjail 提示“Process will be UID/EUID=0 ... root-level access” | 5.2 ms（外层） |
+| `--iface_no_lo` 断网 | uid 1000 | run 到 Python 内 | 1 | `""` | `OSError: [Errno 101] Network is unreachable` | 19.932 ms |
+| seccomp / NNP 查询 | uid 1000 | run 成功 | 0 | `0 1\n` | `""` | 15.463 ms |
+
+非 root 的完整 host argv：
+
+```text
+["nsjail","--quiet","--disable_proc","--iface_no_lo","--time_limit","5",
+ "--rlimit_as","512","--rlimit_cpu","10",
+ "-R","/bin","-R","/usr","-R","/lib","-R","/lib64",
+ "-R","/etc/ld.so.cache","-R","/dev/null",
+ "--","/usr/bin/echo","ok"]
+```
+
+结论与限制：
+
+- `available()=true` 且真实 run 成功，不存在“只借 PATH 判可用、run 必失败”的本次样本。
+  但 `available()` 仍只探测 PATH，不探测 userns/root/cap；在禁用 unprivileged userns
+  的 Linux 上仍可能出现 available=true、run 失败。
+- `NsjailBackend.build_argv()` 当前**没有传 seccomp policy**。子进程内
+  `PR_GET_SECCOMP` 实测为 `0`（未启用 seccomp filter），`NoNewPrivs=1`；内核/libseccomp
+  允许 filter 加载（单独探针 rc=0）。因此本后端的强隔离来自命名空间 + rlimit +
+  无网络接口，不应表述为“已启用 seccomp”。代码 docstring 已按实测更正。
+- WSL2 上 Docker 后端为 false，因为 Ubuntu 未启用 Docker Desktop WSL integration；
+  Windows 宿主侧的 DockerBackend 已单独真跑通过。
+
+## 本次代码修复
+
+`DockerBackend.run()`：
+
+1. 每次运行使用临时 `--cidfile` 与唯一 `--name turing-sbx-<12hex>`；
+2. 超时（`SandboxTimeout`）后读取 cidfile（短暂轮询），执行
+   `docker kill <cid>` + `docker rm -f <cid>`；cidfile 未落盘时用唯一 name 兜底；
+3. 清理是 best-effort，单条命令 5s 上限；失败记录在 `last_cleanup`，不覆盖原始
+   `SandboxTimeout`；
+4. 无论成功/失败都清理临时 cidfile 目录。
+
+新增 5 个测试：cidfile/name 唯一性、cidfile 清理、kill/rm 失败不掩盖超时、
+cidfile 缺失回退 name、真实 Docker 超时无孤儿（`TURING_DOCKER_E2E=1` 才执行）。
