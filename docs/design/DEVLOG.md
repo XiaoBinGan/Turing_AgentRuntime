@@ -7,7 +7,7 @@
 
 **当前状态：0 个 🔴，0 个 ⚠️。**
 
-最后更新：全部完成（1602 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
+最后更新：全部完成（2484 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
 
 **生产化加固（第二轮）**：并发安全 · SQLite 持久化 · 真实语义召回 · 隔离后端 SPI —— 见文末「生产化加固」。
 
@@ -195,14 +195,14 @@
 | 并发安全（gateway / resources / blackboard 加锁） | ✅ | 同上 | `test_concurrency.py` 17 例（含 4 条负向对照） |
 | 真实持久化（WAL + 事务 + 按租户查询） | ✅ | `core/sqlite_store.py` | `test_sqlite_store.py` 70 例 |
 | 真实语义召回（Embedding SPI + 降级记账） | ✅ | `adapters/embeddings.py` `plane/semantic.py` | `test_embeddings.py` 55 例；真实网关 hit@1 1/5→4/5 |
-| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 49 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 87 例）；本机真跑 docker |
+| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 63 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 101 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp 真跑 |
 | 多模型 token 标定 | ✅ | `builder.TokenProfile.tool_overhead_fixed` | 4 模型实测：中文高估 1.44~1.57x、tools 开销 51~274 |
 
 ## 完工判据
 
 `./verify.sh` 全绿 **且** 本清单不再有 🔴 / ⚠️ **且** README 与两份架构文档同步。
 
-当前：**2163 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
+当前：**2484 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
 
 
 ---
@@ -954,3 +954,26 @@ LLM 第 2 步崩溃 → 恢复后看到 [('deploy', True)] / observations [('dep
 
 `_manifest()` 把 `ToolRegistry.get()` 的 `(manifest, fn)` 元组当 manifest 用
 → `side_effect` 永远 None → 只读工具也被落盘。
+
+---
+
+## 第二十九轮：nsjail seccomp（+4 用例）
+
+`NsjailBackend` 之前只靠命名空间 + rlimit，子进程实测 `Seccomp=0`。本轮默认开启
+Kafel seccomp：`DEFAULT ALLOW` + `ERRNO(1)` 阻断 mount/umount/ptrace/unshare/
+bpf/keyctl/io_uring 等 32 个高危 syscall；默认白名单命令需要的 syscall 放行。
+`available()` 的最小探针带同一策略，Kafel 拒绝策略时直接 false 并保留编译错误首行。
+
+WSL2 实测（Ubuntu 22.04 / nsjail d86985b）：
+
+```
+PR_GET_SECCOMP=2  NoNewPrivs=1
+echo/ls/cat/python3/grep/git --version 全部 exit 0
+ptrace(PTRACE_TRACEME) -1 errno=1；unshare(CLONE_NEWUSER) -1 errno=1
+关闭 seccomp 对照：seccomp=0，ptrace=0 unshare=0
+无效策略 DEFAULT BOGUS → available=false，reason 含 Could not compile policy
+```
+
+测试：沙箱三件套 101 例（63+33+5，2 个 E2E 默认跳过）；全量 2484；`verify.sh`
+10 道门禁全绿。限制：当前是「最小拒绝」策略，不是按命令裁剪的严格 allowlist；
+需要更严时通过 `seccomp_policy=` 传入自己的 Kafel 策略。

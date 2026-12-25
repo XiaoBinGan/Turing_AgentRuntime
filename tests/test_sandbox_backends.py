@@ -1,10 +1,10 @@
 """tests/test_sandbox_backends.py — W27 执行隔离后端 SPI 的单测。
 
-约束（本机事实，测试必须遵守）：
-* 本机 **有** `/usr/local/bin/docker` 但**没有** daemon，也**没有** nsjail。
-  所以全部容器/内核后端的可用性判定走 `probe=` / `which=` 注入，
-  执行层走 `backend._execute` monkeypatch（实例属性覆盖绑定方法）——
-  **绝不真的调用 docker / nsjail**。
+约束（测试必须遵守）：
+* 默认不依赖宿主 Docker / nsjail：可用性走 `probe=` / `which=` 注入，执行层走
+  `backend._execute` monkeypatch（实例属性覆盖绑定方法）。
+* 真实 Docker / nsjail 用例仅在 `TURING_DOCKER_E2E=1` / `TURING_NSJAIL_SECCOMP_E2E=1`
+  时运行，其他环境默认跳过。
 * 超时用例靠真实子进程（`python3` 脚本 + `sleep` 孙进程），验证「杀的是进程组」。
 * 断言里不假设任何具体路径 / 用户名。
 
@@ -31,6 +31,7 @@ from contracts import SandboxPolicy  # noqa: E402
 from plane.sandbox_backends import (  # noqa: E402
     DEFAULT_DOCKER_IMAGE,
     DEFAULT_PREFER,
+    NSJAIL_SECCOMP_POLICY,
     SHELL_META,
     STRENGTH_RANK,
     BackendSelector,
@@ -637,6 +638,100 @@ class TestNsjailBackend(unittest.TestCase):
         box = NsjailBackend(policy=SandboxPolicy(timeout_ms=1200))
         host = box.build_argv(["echo", "x"])
         self.assertEqual(host[host.index("--time_limit") + 1], "2")
+
+    def test_13c_seccomp_policy_in_probe_and_run_argv(self) -> None:
+        """默认 seccomp 策略必须同时进入 available() 探针与 run argv。"""
+        fake = _FakeExec(stdout="ok\n")
+        box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
+                            policy=SandboxPolicy(), search_path="")
+        box._execute = fake                                  # noqa: SLF001
+        self.assertTrue(box.available())
+        probe = fake.calls[0]
+        self.assertIn("--seccomp_string", probe)
+        self.assertEqual(probe[probe.index("--seccomp_string") + 1],
+                         NSJAIL_SECCOMP_POLICY)
+        self.assertIn("ptrace", NSJAIL_SECCOMP_POLICY)
+        self.assertIn("DEFAULT ALLOW", NSJAIL_SECCOMP_POLICY)
+
+        run_fake = _FakeExec(stdout="hi\n")
+        box._execute = run_fake                              # noqa: SLF001
+        box.run(["echo", "hi"])
+        host = run_fake.calls[0]
+        self.assertIn("--seccomp_string", host)
+        self.assertEqual(host[host.index("--seccomp_string") + 1],
+                         NSJAIL_SECCOMP_POLICY)
+
+    def test_13d_seccomp_policy_can_be_disabled(self) -> None:
+        box = NsjailBackend(policy=SandboxPolicy(), seccomp_policy=None)
+        host = box.build_argv(["echo", "x"])
+        self.assertNotIn("--seccomp_string", host)
+
+    def test_13e_seccomp_policy_rejected_makes_unavailable(self) -> None:
+        """Kafel 编译拒绝策略 → available false，reason 保留原始错误首行。"""
+        fake = _FakeExec(
+            exit_code=255,
+            stderr="Could not compile policy: 1:9: syntax error, unexpected IDENTIFIER\n",
+        )
+        box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
+                            policy=SandboxPolicy(), search_path="",
+                            seccomp_policy="DEFAULT BOGUS")
+        box._execute = fake                                  # noqa: SLF001
+        self.assertFalse(box.available())
+        self.assertIn("probe failed: exit 255", box.reason)
+        self.assertIn("Could not compile policy", box.reason)
+        probe = fake.calls[0]
+        self.assertEqual(probe[probe.index("--seccomp_string") + 1],
+                         "DEFAULT BOGUS")
+
+    @unittest.skipUnless(os.environ.get("TURING_NSJAIL_SECCOMP_E2E") == "1",
+                         "设置 TURING_NSJAIL_SECCOMP_E2E=1 才跑真实 nsjail seccomp")
+    def test_13f_real_nsjail_seccomp_e2e(self) -> None:
+        """WSL2 真跑：默认命令不误杀、PR_GET_SECCOMP=2、ptrace 被 ERRNO(1) 拦。"""
+        allowed = ("echo", "ls", "cat", "python3", "grep", "git")
+        box = NsjailBackend(policy=SandboxPolicy(
+            allowed_commands=allowed, timeout_ms=10000, max_output_bytes=4096))
+        if not box.available():
+            self.skipTest(f"nsjail 不可用：{box.reason}")
+
+        for argv, want_out in (
+            (["echo", "ok"], "ok\n"),
+            (["python3", "-c", "print(1)"], "1\n"),
+        ):
+            with self.subTest(argv=argv):
+                got = box.run(argv)
+                self.assertEqual(got["exit_code"], 0, got)
+                self.assertEqual(got["stdout"], want_out)
+
+        for argv in (
+            ["ls", "-1", "/usr/bin"],
+            ["cat", "/usr/lib/os-release"],
+            ["grep", "--version"],
+            ["git", "--version"],
+        ):
+            with self.subTest(argv=argv):
+                got = box.run(argv)
+                self.assertEqual(got["exit_code"], 0, got)
+
+        code = ("exec('import ctypes\\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\\n"
+                "print(libc.prctl(21, 0, 0, 0, 0), libc.prctl(39, 0, 0, 0, 0))')")
+        got = box.run(["python3", "-c", code])
+        self.assertEqual(got["exit_code"], 0, got)
+        self.assertEqual(got["stdout"].strip(), "2 1")
+
+        code = ("exec('import ctypes\\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\\n"
+                "ctypes.set_errno(0)\\n"
+                "print(libc.ptrace(0, 0, 0, 0), ctypes.get_errno())')")
+        got = box.run(["python3", "-c", code])
+        self.assertEqual(got["exit_code"], 0, got)
+        self.assertEqual(got["stdout"].strip(), "-1 1")
+
+        bad = NsjailBackend(policy=SandboxPolicy(allowed_commands=("echo",)),
+                            seccomp_policy="DEFAULT BOGUS")
+        self.assertFalse(bad.available())
+        self.assertIn("probe failed", bad.reason)
+        self.assertIn("Could not compile policy", bad.reason)
 
 
 # ══════════════════════════════════════════════════════════════
