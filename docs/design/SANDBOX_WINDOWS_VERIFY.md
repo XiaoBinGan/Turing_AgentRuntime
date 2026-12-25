@@ -33,15 +33,15 @@
 | 环境 | 沙箱三件套 | 全量 / verify.sh |
 |---|---|---|
 | WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
-| WSL2 Ubuntu（改动后） | `Ran 92 tests ... OK (skipped=1)` | `verify.sh`：`Ran 2475 tests`，10 道门禁全绿 |
+| WSL2 Ubuntu（第二轮后） | `Ran 97 tests ... OK (skipped=1)` | `verify.sh`：`Ran 2480 tests`，10 道门禁全绿 |
 | Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
-| Windows 原生（改动后） | `Ran 92 tests`：18 failures / 12 errors / 2 skipped | `Ran 2475 tests`：33 failures / 88 errors / 5 skipped |
+| Windows 原生（第二轮后） | `Ran 97 tests`：11 failures / 10 errors / 2 skipped | `Ran 2480 tests`：22 failures / 86 errors / 5 skipped |
 
 Windows 原生失败来自测试本身使用 POSIX 语义（`echo` 外部命令、`/bin/echo`、`sleep`、
 `/tmp`、POSIX 进程组等），不是本次 Docker 超时改动引入；Docker 后端自身的 18 个
 单测在 Windows 上为 17 OK + 1 skipped（真实 Docker 用例默认用环境变量开启）。
-`skipped=1` 是 `TURING_DOCKER_E2E=1` 才执行的真实 Docker 超时用例；WSL Ubuntu
-没有挂载 Docker socket，因此默认跳过。
+`skipped=1` 是 `TURING_DOCKER_E2E=1` 才执行的真实 Docker 超时用例。WSL2 开启
+Docker Desktop 集成后，该用例在 WSL2 也真实通过（`Ran 1 test ... OK`，1.820s）。
 
 ## 可用性与 rlimits
 
@@ -51,7 +51,7 @@ Windows 原生失败来自测试本身使用 POSIX 语义（`echo` 外部命令�
 |---|---|---|---|---|
 | macOS 0.9.0（任务提供） | true / `process` | true / `container` | false（无 Linux namespace/seccomp） | false / `none` |
 | Windows 最终 | true / `process` | true / `container` | false / `kernel`（not found in PATH） | false / `none` |
-| WSL2 最终 | true / `process` | false / `container`（`Cannot connect to the Docker daemon at unix:///var/run/docker.sock`） | true / `kernel` | false / `none` |
+| WSL2 最终（Docker 集成 + nsjail 探针后） | true / `process` | true / `container`（`docker info ok（/usr/bin/docker）`） | true / `kernel`（`found in PATH + probe ok（/usr/local/bin/nsjail）`） | false / `none` |
 
 Windows 最终 `reason`：
 
@@ -63,7 +63,10 @@ Windows 最终 `reason`：
 Windows 初始状态下 Docker daemon 未启动，`docker version` 报
 `open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`；
 启动 Docker Desktop 并准备镜像后 Docker 才变为 true。WSL2 中 nsjail 初始未安装，
-编译安装后变为 true。
+编译安装后变为 true；Docker 初始为 false（`Cannot connect to the Docker daemon at
+unix:///var/run/docker.sock`），在 Docker Desktop 设置
+`EnableIntegrationWithDefaultWslDistro=true`、`IntegratedWslDistros=["Ubuntu"]`
+并重启后变为 true。
 
 `enforceable_rlimits()` 实际探测：
 
@@ -115,6 +118,40 @@ docker rm -f 8c8b8ea4105bf5da43b2f11dad2268c796e450bd6e4ef261ed6d9bc039068387 ->
 （`TURING_DOCKER_E2E=1`，`test_sandbox_backends.TestDockerBackend.test_11i...`）
 在 Windows 上 `Ran 1 test ... OK`，耗时 1.805s。
 
+## WSL2 Docker Desktop 集成（第二轮）
+
+Docker Desktop 设置保存为 `EnableIntegrationWithDefaultWslDistro=true`、
+`IntegratedWslDistros=["Ubuntu"]`，备份为 `settings-store.json.bak-wsl-integration`；
+重启后 WSL2 Ubuntu 内 `docker version` 显示 Client/Server 都是 28.4.0，镜像
+`python:3.11-alpine` 在本地。
+
+WSL2 内用同一 `DockerBackend` 真跑 9 个场景（`python3.12.13`）：
+
+| 场景 | exit | stdout / stderr | 耗时 ms |
+|---|---|---|---|
+| echo `["echo","hello"]` | 0 | `hello\n` / `""` | 302.759 |
+| 非白名单 `sh` | — | `PermissionError: executable 不在白名单: 'sh'` | 0.02（外层） |
+| 元字符 `echo "hi;id"` | — | `PermissionError: argv[1] 含 shell 元字符 [';']` | 0.01（外层） |
+| timeout（1s） | — | `SandboxTimeout`；kill/rm 后无孤儿容器 | 1153.77（外层） |
+| `max_output_bytes=64` | 0 | 64 个 `x`，`truncated=true` | 243.847 |
+| cwd 读宿主文件 | 0 | `host-file-via-cwd\n` / `""` | 236.422 |
+| `--network=none` 连接 `1.1.1.1:80` | 1 | `""` / `OSError: [Errno 101] Network unreachable` | 347.682 |
+| cgroup 限制 | 0 | `536870912 100000 100000\n` / `""` | 231.151 |
+| OOM（64m 限 128MiB） | 137 | `""` / `""` | 396.008 |
+
+超时清理：
+
+```text
+docker kill 25ce4860100ffb20d524d7420b68b6bb170154ecc32df314816dd764f4420fec -> exit 0
+docker rm -f 25ce4860100ffb20d524d7420b68b6bb170154ecc32df314816dd764f4420fec -> exit 0
+docker ps -aq --filter name=^turing-sbx-46a4d9b72527$ -> 空
+docker inspect turing-sbx-46a4d9b72527 -> exit 1（No such object）
+```
+
+WSL2 内 `TURING_DOCKER_E2E=1` 的真实超时用例 `Ran 1 test ... OK`（1.820s）。
+集成后 WSL2 沙箱三件套 `Ran 97 tests ... OK (skipped=1)`；全量 `verify.sh`
+`Ran 2480 tests`，10 道门禁全绿。
+
 ## WSL2 nsjail 真实执行
 
 环境：Ubuntu 22.04.5 LTS / 内核 `6.18.58.1-microsoft-standard-WSL2`，`/usr/local/bin/nsjail`，
@@ -142,15 +179,21 @@ docker rm -f 8c8b8ea4105bf5da43b2f11dad2268c796e450bd6e4ef261ed6d9bc039068387 ->
 
 结论与限制：
 
-- `available()=true` 且真实 run 成功，不存在“只借 PATH 判可用、run 必失败”的本次样本。
-  但 `available()` 仍只探测 PATH，不探测 userns/root/cap；在禁用 unprivileged userns
-  的 Linux 上仍可能出现 available=true、run 失败。
+- `NsjailBackend.available()` 现在在 PATH 命中后执行最小真实探针
+  （`--quiet --disable_proc --iface_no_lo --time_limit 3` + 最小只读挂载 +
+  `/bin/echo ok`），`exit 0` 且 stdout 含 `ok` 才返回 true，结果缓存。
+  WSL2 实测 reason 为 `found in PATH + probe ok（/usr/local/bin/nsjail）`，
+  `run(["echo","ok"])` exit 0（4.904 ms，stdout `ok\n`）。
+- 权限失败模拟：把临时目录里的假 `nsjail` 放进 `search_path`，脚本以 255 退出并
+  输出 `nsjail: userns disabled (simulated permission failure)`；`available()` 返回
+  false，reason 为 `probe failed: exit 255: nsjail: userns disabled
+  (simulated permission failure)`。
 - `NsjailBackend.build_argv()` 当前**没有传 seccomp policy**。子进程内
   `PR_GET_SECCOMP` 实测为 `0`（未启用 seccomp filter），`NoNewPrivs=1`；内核/libseccomp
   允许 filter 加载（单独探针 rc=0）。因此本后端的强隔离来自命名空间 + rlimit +
   无网络接口，不应表述为“已启用 seccomp”。代码 docstring 已按实测更正。
-- WSL2 上 Docker 后端为 false，因为 Ubuntu 未启用 Docker Desktop WSL integration；
-  Windows 宿主侧的 DockerBackend 已单独真跑通过。
+- Docker Desktop WSL 集成开启后，WSL2 内 Docker 后端已为 true；Windows 宿主侧
+  DockerBackend 的实测结果保持不变。
 
 ## 本次代码修复
 

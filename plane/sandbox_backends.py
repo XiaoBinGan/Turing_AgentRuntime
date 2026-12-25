@@ -30,7 +30,7 @@
 `DockerBackend`         container     `docker run --rm --network=none --memory --cpus`；
                                      可用性 = which(docker) + `docker info` 退出 0。
 `NsjailBackend`         kernel        `nsjail --disable_proc --iface_no_lo --time_limit`；
-                                     可用性 = which(nsjail)（**注意**：不探测 root/cap 权限）。
+                                     可用性 = which(nsjail) + 最小真实探针（echo ok）。
 `NullBackend`           none          永远不可用，run 必抛 `SandboxUnavailable`。
                                      用于「要求强隔离但环境不具备」时**明确失败**。
 ======================  ============  ==============================================
@@ -61,9 +61,9 @@
 * `DockerBackend` 超时后不再只杀宿主侧 `docker` CLI：`run()` 传
   `--cidfile` + 唯一 `--name`，超时路径用 `docker kill` + `docker rm -f`
   兜底（best-effort，记录在 `last_cleanup`），避免留下孤儿容器。
-* `NsjailBackend.available()` 只探测 PATH。nsjail 通常需要 root 或
-  `kernel.unprivileged_userns_clone`，这些**没有**探测 → 可能出现
-  「available() 为真但 run 失败」。
+* `NsjailBackend.available()` 找到 PATH 后会跑一次最小真实探针
+  （`nsjail --quiet --disable_proc --iface_no_lo ... -- echo ok`），覆盖
+  userns/root 权限不足导致“PATH 有、run 必失败”的情况。
 
 跑法：
     cd /Users/supre/Documents/tmp/agent-runtime && python3 -m unittest tests.test_sandbox_backends -v
@@ -146,6 +146,10 @@ DOCKER_CLEANUP_TIMEOUT_MS = 5000
 
 #: 等 Docker CLI 把容器 ID 写进 --cidfile 的上限（超时瞬间可能还没落盘）
 DOCKER_CIDFILE_WAIT_S = 1.0
+
+#: nsjail.available() 的最小真实探针：3s 授权/命名空间探测
+NSJAIL_PROBE_TIMEOUT_MS = 3000
+NSJAIL_PROBE_TIME_LIMIT_S = 3
 
 
 # ══════════════════════════════════════════════════════════════
@@ -750,9 +754,9 @@ class NsjailBackend(_BaseBackend):
     `Seccomp=0`、`NoNewPrivs=1`；强度来自命名空间与 rlimit，不能宣称为
     「已启用 seccomp」。
 
-    `available()` **只**探测 PATH —— 是否具备 userns/root 权限没有探测。这是
-    刻意保守的诚实：宁可 available()=True 而在 run 时报错（可观测），也不假装
-    自己知道。
+    `available()` 先查 PATH，再跑一次最小真实探针（`echo ok`），覆盖 userns/root
+    权限不足导致「PATH 有、run 必失败」的情况。探针结果缓存到 `_available`。
+    `probe=` 注入仍然优先，用作测试/选择器的显式覆盖。
     """
 
     name = "nsjail"
@@ -788,7 +792,56 @@ class NsjailBackend(_BaseBackend):
         path = path or self._which(self.binary)
         if not path:
             return self._note(False, "not found in PATH")
-        return self._note(True, f"found in PATH（{path}；未探测 userns/root 权限）")
+
+        # PATH 有 nsjail 不等于内核/容器权限允许它跑：userns 被禁、seccomp 策略
+        # 拦截、缺 CAP_SYS_ADMIN 都可能让 run 全失败。做一次最小真实探针，
+        # 结果缓存，避免 available() 每次调用都多起一个进程。
+        try:
+            raw = self._execute(
+                self._probe_argv(path), timeout_ms=NSJAIL_PROBE_TIMEOUT_MS,
+                env=dict(BASE_ENV))
+        except SandboxTimeout:
+            return self._note(
+                False, f"probe failed: timeout after {NSJAIL_PROBE_TIMEOUT_MS}ms")
+        except (SandboxUnavailable, OSError) as exc:
+            return self._note(False, f"probe failed: {exc}")
+
+        code = int(raw.get("exit_code", -1))
+        stdout = str(raw.get("stdout") or "")
+        stderr = str(raw.get("stderr") or "").strip()
+        if code == 0 and "ok" in stdout:
+            return self._note(True, f"found in PATH + probe ok（{path}）")
+
+        first_err = stderr.splitlines()[0][:200] if stderr else ""
+        if code == 0:
+            detail = "stdout missing 'ok'"
+        else:
+            detail = f"exit {code}" + (f": {first_err}" if first_err else "")
+        return self._note(False, f"probe failed: {detail}")
+
+    @staticmethod
+    def _root_binds() -> list[str]:
+        """只挂跑命令需要的最小只读目录；不挂 `/`（否则带回 `/proc`、`/sys`）。"""
+        binds: list[str] = []
+        for root in ("/bin", "/usr", "/lib", "/lib64", "/etc/ld.so.cache"):
+            if os.path.exists(root):
+                binds.extend(["-R", root])
+        if os.path.exists("/dev/null"):
+            binds.extend(["-R", "/dev/null"])
+        return binds
+
+    def _probe_argv(self, nsjail_path: str) -> list[str]:
+        """最小真实探针：不挂 `/proc`、无 loopback、3s 限时，执行 echo ok。"""
+        echo_path = "/bin/echo" if os.path.exists("/bin/echo") else "/usr/bin/echo"
+        return [
+            nsjail_path,
+            "--quiet",
+            "--disable_proc",
+            "--iface_no_lo",
+            "--time_limit", str(NSJAIL_PROBE_TIME_LIMIT_S),
+            *self._root_binds(),
+            "--", echo_path, "ok",
+        ]
 
     def build_argv(self, argv: Sequence[str], *, cwd: str | None = None,
                    timeout_ms: int | None = None,
@@ -810,19 +863,13 @@ class NsjailBackend(_BaseBackend):
         # nsjail 新建 mount namespace，里面默认是空的 —— 什么都不挂时白名单里的
         # 命令一个都不存在，每次 run 都是
         #   `execve('/usr/bin/echo') failed: No such file or directory`
-        # 而 `available()` 仍为 True（它只查 PATH），于是"内核级隔离后端可用"
-        # 这件事从头到尾没被真跑过。
+        # 旧实现 available() 只查 PATH，于是"内核级隔离后端可用"这件事从头到尾
+        # 没被真跑过；现在 available() 的探针也走同一组最小挂载。
         # 但**不能图省事挂 `-R /`**：宿主根的 bind mount 会把 `/proc` 和
         # `/sys` 一起带回来，`--disable_proc` 与 `--iface_no_lo` 的承诺当场作废
         # （`ls /sys/class/net` 能看见宿主所有网卡、`cat /proc/self/status`
         # 能看见宿主进程表）。只读挂载可执行文件所在的最小目录。
-        for _root in ("/bin", "/usr", "/lib", "/lib64", "/etc/ld.so.cache"):
-            if os.path.exists(_root):
-                cmd.extend(["-R", _root])
-        cmd.extend([
-            # `/dev/null` 之类：不给的话很多程序会报错，但不挂整个 /dev
-            "-R", "/dev/null",
-        ] if os.path.exists("/dev/null") else [])
+        cmd.extend(self._root_binds())
         # 网络：nsjail 默认新建 netns（`--disable_clone_newnet` 反而会共享宿主网络，
         # 语义正好相反，不传）。`--iface_no_lo` 连 loopback 都不给 → 打不到本机服务。
         # 只有显式 allow_network=True 时才放开 loopback。

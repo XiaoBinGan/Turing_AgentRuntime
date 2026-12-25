@@ -521,11 +521,80 @@ class TestNsjailBackend(unittest.TestCase):
         self.assertIn("not found in PATH", box.reason)
         self.assertEqual(box.strength, "kernel")
 
-    def test_12b_available_true_with_binary(self) -> None:
+    def test_12b_available_true_when_path_and_probe_ok(self) -> None:
+        """PATH 有 nsjail 且最小真实探针成功 → available True。"""
+        fake = _FakeExec(stdout="ok\n")
         box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
                             policy=SandboxPolicy(), search_path="")
+        box._execute = fake                                  # noqa: SLF001
         self.assertTrue(box.available())
-        self.assertIn("nsjail", box.reason)
+        self.assertIn("found in PATH + probe ok", box.reason)
+        self.assertEqual(len(fake.calls), 1)
+        probe = fake.calls[0]
+        self.assertEqual(probe[0], "/usr/local/bin/nsjail")
+        self.assertIn("--disable_proc", probe)
+        self.assertIn("--iface_no_lo", probe)
+        self.assertIn("--time_limit", probe)
+        self.assertEqual(probe[-1], "ok")
+        self.assertEqual(probe[-3], "--")
+        self.assertTrue(probe[-2].endswith("/echo"))
+
+    def test_12c_available_false_when_probe_fails(self) -> None:
+        """PATH 有 nsjail 但权限探针非 0 → false，reason 带退出码与 stderr 首行。"""
+        fake = _FakeExec(exit_code=255, stderr="userns disabled\nstack\n")
+        box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
+                            policy=SandboxPolicy(), search_path="")
+        box._execute = fake                                  # noqa: SLF001
+        self.assertFalse(box.available())
+        self.assertIn("probe failed: exit 255", box.reason)
+        self.assertIn("userns disabled", box.reason)
+        self.assertNotIn("stack", box.reason)
+
+    def test_12d_available_false_when_probe_stdout_missing_ok(self) -> None:
+        """探针 exit 0 但 stdout 没有 ok → false，不把空输出当成功。"""
+        fake = _FakeExec(exit_code=0, stdout="")
+        box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
+                            policy=SandboxPolicy(), search_path="")
+        box._execute = fake                                  # noqa: SLF001
+        self.assertFalse(box.available())
+        self.assertIn("probe failed", box.reason)
+        self.assertIn("stdout missing 'ok'", box.reason)
+
+    def test_12e_available_false_when_probe_times_out(self) -> None:
+        """探针卡住 → false，reason 写明 3s 超时，不冒充可用。"""
+        def _hang(argv, **kwargs):
+            raise SandboxTimeout("timeout", argv=argv)
+
+        box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
+                            policy=SandboxPolicy(), search_path="")
+        box._execute = _hang                                 # noqa: SLF001
+        self.assertFalse(box.available())
+        self.assertIn("probe failed: timeout after 3000ms", box.reason)
+
+    def test_12f_probe_is_cached(self) -> None:
+        """同一个实例只探一次；reset() 后才允许重探。"""
+        fake = _FakeExec(stdout="ok\n")
+        box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
+                            policy=SandboxPolicy(), search_path="")
+        box._execute = fake                                  # noqa: SLF001
+        self.assertTrue(box.available())
+        self.assertTrue(box.available())
+        self.assertEqual(len(fake.calls), 1)
+        box.reset()
+        self.assertTrue(box.available())
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_12g_probe_override_takes_precedence(self) -> None:
+        """self.probe 显式覆盖仍然优先，不触碰 PATH / 真实探针。"""
+        def _boom(*args, **kwargs):
+            raise AssertionError("probe= 覆盖时不该执行真实探针")
+
+        box = NsjailBackend(probe=lambda _name: True,
+                            which=_boom, policy=SandboxPolicy(),
+                            search_path="")
+        box._execute = _boom                                 # noqa: SLF001
+        self.assertTrue(box.available())
+        self.assertEqual(box.reason, "probe says yes")
 
     def test_13_run_argv_has_kernel_flags(self) -> None:
         """run 的 argv 含 --time_limit 与 --disable_proc，命令在 `--` 之后。"""
@@ -651,9 +720,12 @@ class TestBackendSelector(unittest.TestCase):
         # 装了 nsjail 的机器上它应当是 available=True —— 断言只在"没装"时成立，
         # 否则这条用例会变成"宿主机装了什么"的镜像（243 上装了 nsjail 就红）。
         if not rows[0]["available"]:
-            self.assertEqual(rows[0]["reason"], "not found in PATH")
+            self.assertTrue(
+                rows[0]["reason"] == "not found in PATH"
+                or rows[0]["reason"].startswith("probe failed"),
+                f"未预期的理由：{rows[0]['reason']!r}")
         else:
-            self.assertIn("found in PATH", rows[0]["reason"])
+            self.assertIn("found in PATH + probe ok", rows[0]["reason"])
         docker_row = rows[1]
         if not docker_row["available"]:      # 三种真实分支都要有可读理由
             self.assertTrue(

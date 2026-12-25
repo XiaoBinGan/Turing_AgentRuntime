@@ -71,7 +71,7 @@ flowchart TB
         VEC["VectorBackend<br/>memory / qdrant / milvus<br/>46 用例"]:::store
         FTS["FTS5 索引<br/>24 用例"]:::store
         DIST["分布式配额<br/>38 用例"]:::store
-        SB["沙箱后端<br/>process / container<br/>54 + 33 + 5 用例"]:::store
+        SB["沙箱后端<br/>process / container<br/>59 + 33 + 5 用例"]:::store
     end
 
     subgraph EXT["⑧ 外部系统（均已真跑验证）"]
