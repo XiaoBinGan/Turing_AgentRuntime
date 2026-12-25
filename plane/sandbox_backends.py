@@ -92,6 +92,7 @@ __all__ = [
     "BASE_ENV",
     "DEFAULT_DOCKER_IMAGE",
     "DEFAULT_PREFER",
+    "NSJAIL_SECCOMP_POLICY",
     "SHELL_META",
     "STRENGTH_RANK",
     "BackendSelector",
@@ -150,6 +151,22 @@ DOCKER_CIDFILE_WAIT_S = 1.0
 #: nsjail.available() 的最小真实探针：3s 授权/命名空间探测
 NSJAIL_PROBE_TIMEOUT_MS = 3000
 NSJAIL_PROBE_TIME_LIMIT_S = 3
+
+#: nsjail 的默认 seccomp 策略（Kafel）。
+#:
+#: 采用 DEFAULT ALLOW + 高危 syscall ERRNO(1) 的“最小拒绝”策略：默认白名单命令
+#: （echo/ls/cat/python3/git/grep）需要的 syscall 全部放行，同时阻断沙箱逃逸/
+#: 内核攻击面。Kafel 的 amd64 表里卸载 syscall 名为 `umount`（不是 umount2）。
+#: 需要更严格的 allowlist 时，调用方可通过 `seccomp_policy=` 传入自己的策略。
+NSJAIL_SECCOMP_POLICY = (
+    "ERRNO(1) { mount, umount, pivot_root, chroot, unshare, setns, ptrace, "
+    "process_vm_readv, process_vm_writev, reboot, kexec_load, kexec_file_load, "
+    "init_module, finit_module, delete_module, swapon, swapoff, bpf, "
+    "perf_event_open, keyctl, add_key, request_key, open_by_handle_at, "
+    "userfaultfd, io_uring_setup, io_uring_enter, io_uring_register, "
+    "mount_setattr, move_mount, fsmount, open_tree, name_to_handle_at } "
+    "DEFAULT ALLOW"
+)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -750,12 +767,14 @@ class DockerBackend(_BaseBackend):
 class NsjailBackend(_BaseBackend):
     """内核级隔离（nsjail：命名空间 + rlimit + 无 loopback）。
 
-    **注意**：当前 `build_argv()` 没有传 seccomp policy。WSL2 实测子进程
-    `Seccomp=0`、`NoNewPrivs=1`；强度来自命名空间与 rlimit，不能宣称为
-    「已启用 seccomp」。
+    **seccomp 默认开启**：`NSJAIL_SECCOMP_POLICY` 用 Kafel 的
+    `DEFAULT ALLOW` + `ERRNO(1)` 阻断 mount/umount/ptrace/unshare 等高危 syscall，
+    默认白名单命令需要的 syscall 放行。WSL2 实测子进程 `PR_GET_SECCOMP=2`、
+    `NoNewPrivs=1`。传 `seccomp_policy=None` 可关闭（用于对比/排障，不推荐）。
 
     `available()` 先查 PATH，再跑一次最小真实探针（`echo ok`），覆盖 userns/root
-    权限不足导致「PATH 有、run 必失败」的情况。探针结果缓存到 `_available`。
+    权限不足导致「PATH 有、run 必失败」的情况；探针带同一 seccomp 策略，策略被
+    Kafel 拒绝时 available() 直接为 false。探针结果缓存到 `_available`。
     `probe=` 注入仍然优先，用作测试/选择器的显式覆盖。
     """
 
@@ -766,7 +785,8 @@ class NsjailBackend(_BaseBackend):
                  probe: Callable[[str], bool] | None = None,
                  which: Callable[[str], str | None] | None = None,
                  binary: str = "nsjail",
-                 search_path: str | None = BASE_ENV["PATH"]) -> None:
+                 search_path: str | None = BASE_ENV["PATH"],
+                 seccomp_policy: str | None = NSJAIL_SECCOMP_POLICY) -> None:
         super().__init__(policy=policy, probe=probe)
         self._which = which if which is not None else shutil.which
         self.binary = binary
@@ -774,6 +794,8 @@ class NsjailBackend(_BaseBackend):
         #: 调用方进程的 PATH 漂移（ssh 非登录 shell 里没有 /usr/local/bin，
         #: 会让"装了 nsjail"变成"not found in PATH"）。测试传 `""` 关掉这一层。
         self.search_path = search_path
+        #: Kafel seccomp policy；默认 NSJAIL_SECCOMP_POLICY。None/"" 关闭。
+        self.seccomp_policy = str(seccomp_policy) if seccomp_policy else ""
         self.last_host_argv: list[str] = []
 
     def available(self) -> bool:
@@ -833,15 +855,18 @@ class NsjailBackend(_BaseBackend):
     def _probe_argv(self, nsjail_path: str) -> list[str]:
         """最小真实探针：不挂 `/proc`、无 loopback、3s 限时，执行 echo ok。"""
         echo_path = "/bin/echo" if os.path.exists("/bin/echo") else "/usr/bin/echo"
-        return [
+        cmd = [
             nsjail_path,
             "--quiet",
             "--disable_proc",
             "--iface_no_lo",
             "--time_limit", str(NSJAIL_PROBE_TIME_LIMIT_S),
-            *self._root_binds(),
-            "--", echo_path, "ok",
         ]
+        if self.seccomp_policy:
+            cmd.extend(["--seccomp_string", self.seccomp_policy])
+        cmd.extend(self._root_binds())
+        cmd.extend(["--", echo_path, "ok"])
+        return cmd
 
     def build_argv(self, argv: Sequence[str], *, cwd: str | None = None,
                    timeout_ms: int | None = None,
@@ -859,6 +884,8 @@ class NsjailBackend(_BaseBackend):
             "--rlimit_as", str(int(pol.max_memory_mb)),    # nsjail 单位是 MiB
             "--rlimit_cpu", str(int(pol.max_cpu_seconds)),
         ]
+        if self.seccomp_policy:
+            cmd.extend(["--seccomp_string", self.seccomp_policy])
         # **只挂"跑命令需要的最小集合"，不挂 `/`。**
         # nsjail 新建 mount namespace，里面默认是空的 —— 什么都不挂时白名单里的
         # 命令一个都不存在，每次 run 都是

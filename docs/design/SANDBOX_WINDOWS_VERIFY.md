@@ -33,15 +33,16 @@
 | 环境 | 沙箱三件套 | 全量 / verify.sh |
 |---|---|---|
 | WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
-| WSL2 Ubuntu（第二轮后） | `Ran 97 tests ... OK (skipped=1)` | `verify.sh`：`Ran 2480 tests`，10 道门禁全绿 |
+| WSL2 Ubuntu（第三轮后） | `Ran 101 tests ... OK (skipped=2)` | `verify.sh`：`Ran 2484 tests`，10 道门禁全绿 |
 | Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
-| Windows 原生（第二轮后） | `Ran 97 tests`：11 failures / 10 errors / 2 skipped | `Ran 2480 tests`：22 failures / 86 errors / 5 skipped |
+| Windows 原生（第三轮后） | `Ran 101 tests`：11 failures / 10 errors / 3 skipped | `Ran 2484 tests`：22 failures / 86 errors / 6 skipped |
 
 Windows 原生失败来自测试本身使用 POSIX 语义（`echo` 外部命令、`/bin/echo`、`sleep`、
 `/tmp`、POSIX 进程组等），不是本次 Docker 超时改动引入；Docker 后端自身的 18 个
 单测在 Windows 上为 17 OK + 1 skipped（真实 Docker 用例默认用环境变量开启）。
-`skipped=1` 是 `TURING_DOCKER_E2E=1` 才执行的真实 Docker 超时用例。WSL2 开启
-Docker Desktop 集成后，该用例在 WSL2 也真实通过（`Ran 1 test ... OK`，1.820s）。
+WSL 默认 `skipped=2` 是 `TURING_DOCKER_E2E=1` 与 `TURING_NSJAIL_SECCOMP_E2E=1`
+两个 opt-in 真跑用例；在 WSL2 均已实际执行通过（Docker 超时 1.820s；nsjail
+seccomp 0.084s）。
 
 ## 可用性与 rlimits
 
@@ -152,7 +153,7 @@ WSL2 内 `TURING_DOCKER_E2E=1` 的真实超时用例 `Ran 1 test ... OK`（1.820
 集成后 WSL2 沙箱三件套 `Ran 97 tests ... OK (skipped=1)`；全量 `verify.sh`
 `Ran 2480 tests`，10 道门禁全绿。
 
-## WSL2 nsjail 真实执行
+## WSL2 nsjail 真实执行（第二轮，未启用 seccomp）
 
 环境：Ubuntu 22.04.5 LTS / 内核 `6.18.58.1-microsoft-standard-WSL2`，`/usr/local/bin/nsjail`，
 默认用户 `uid=1000(alben)`；`user.max_user_namespaces=337817`；
@@ -165,7 +166,7 @@ WSL2 内 `TURING_DOCKER_E2E=1` 的真实超时用例 `Ran 1 test ... OK`（1.820
 | echo | uid 1000 | true；run 成功 | 0 | `ok\n` | `""` | 11.069 ms（result） |
 | echo | uid 0（sudo） | true；run 成功 | 0 | `ok\n` | nsjail 提示“Process will be UID/EUID=0 ... root-level access” | 5.2 ms（外层） |
 | `--iface_no_lo` 断网 | uid 1000 | run 到 Python 内 | 1 | `""` | `OSError: [Errno 101] Network is unreachable` | 19.932 ms |
-| seccomp / NNP 查询 | uid 1000 | run 成功 | 0 | `0 1\n` | `""` | 15.463 ms |
+| seccomp / NNP 查询（开启前） | uid 1000 | run 成功 | 0 | `0 1\n` | `""` | 15.463 ms |
 
 非 root 的完整 host argv：
 
@@ -188,12 +189,56 @@ WSL2 内 `TURING_DOCKER_E2E=1` 的真实超时用例 `Ran 1 test ... OK`（1.820
   输出 `nsjail: userns disabled (simulated permission failure)`；`available()` 返回
   false，reason 为 `probe failed: exit 255: nsjail: userns disabled
   (simulated permission failure)`。
-- `NsjailBackend.build_argv()` 当前**没有传 seccomp policy**。子进程内
-  `PR_GET_SECCOMP` 实测为 `0`（未启用 seccomp filter），`NoNewPrivs=1`；内核/libseccomp
-  允许 filter 加载（单独探针 rc=0）。因此本后端的强隔离来自命名空间 + rlimit +
-  无网络接口，不应表述为“已启用 seccomp”。代码 docstring 已按实测更正。
+- `NsjailBackend` 默认启用 Kafel seccomp：`DEFAULT ALLOW` + `ERRNO(1)` 阻断
+  mount/umount/ptrace/unshare/bpf/keyctl/io_uring 等 32 个高危 syscall；默认白名单
+  命令需要的 syscall 放行。`seccomp_policy=None` 可关闭；`available()` 探针带同一
+  策略，Kafel 拒绝时直接 false 并在 reason 中保留编译错误首行。
+- 当前策略是「最小拒绝」而不是按命令裁剪的严格 allowlist；需要更严格隔离时通过
+  `seccomp_policy=` 传入自己的 Kafel 策略。
 - Docker Desktop WSL 集成开启后，WSL2 内 Docker 后端已为 true；Windows 宿主侧
   DockerBackend 的实测结果保持不变。
+
+## WSL2 nsjail seccomp（第三轮）
+
+默认策略 `NSJAIL_SECCOMP_POLICY`：
+
+```text
+ERRNO(1) { mount, umount, pivot_root, chroot, unshare, setns, ptrace,
+ process_vm_readv, process_vm_writev, reboot, kexec_load, kexec_file_load,
+ init_module, finit_module, delete_module, swapon, swapoff, bpf, perf_event_open,
+ keyctl, add_key, request_key, open_by_handle_at, userfaultfd, io_uring_setup,
+ io_uring_enter, io_uring_register, mount_setattr, move_mount, fsmount, open_tree,
+ name_to_handle_at } DEFAULT ALLOW
+```
+
+`available()` 探针和 `run()` 都带同一个 `--seccomp_string`。WSL2 实测：
+
+| 项 | exit | stdout | stderr |
+|---|---|---|---|
+| `echo ok` | 0 | `ok\n` | `""` |
+| `ls -1 /usr/bin` | 0 | 列表（`truncated=true`） | `""` |
+| `cat /usr/lib/os-release` | 0 | Ubuntu 22.04.5 os-release | `""` |
+| `python3 -c "print(1)"` | 0 | `1\n` | `""` |
+| `grep --version` | 0 | `grep (GNU grep) 3.7...` | `""` |
+| `git --version` | 0 | `git version 2.34.1\n` | `""` |
+| seccomp / NNP / ptrace / unshare 查询 | 0 | `2 1\n-1 1\n-1 1\n` | `""` |
+
+查询逐行含义：`PR_GET_SECCOMP=2`（filter 模式）、`NoNewPrivs=1`；`ptrace(PTRACE_TRACEME)`
+返回 -1、errno=1（EPERM）；`unshare(CLONE_NEWUSER)` 返回 -1、errno=1（EPERM）。
+
+关闭 seccomp 的对照（`seccomp_policy=None`）：`available()=true`，同一查询输出
+`0 1\n0 0\n0 0\n`，即未启用 filter 时 ptrace/unshare 可成功。
+
+无效策略 `seccomp_policy="DEFAULT BOGUS"`：`available()=false`，reason：
+
+```text
+probe failed: exit 255: [E][...] preparePolicy():213 Could not compile policy:
+1:9: syntax error, unexpected IDENTIFIER
+```
+
+第三轮测试：沙箱三件套 `Ran 101 tests ... OK (skipped=2)`；`verify.sh`
+`Ran 2484 tests`，10 道门禁全绿；`TURING_NSJAIL_SECCOMP_E2E=1` 的真实 WSL2
+用例 `Ran 1 test ... OK`。
 
 ## 本次代码修复
 

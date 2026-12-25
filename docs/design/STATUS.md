@@ -1,6 +1,6 @@
 # Agent Runtime 全景状态图
 
-> 数据来源：`./verify.sh`（1602 用例 / 11 场景 / 80 断言全绿）
+> 数据来源：`./verify.sh`（2484 用例 / 11 场景 / 80 断言全绿）
 > 最后更新：施工完成态
 
 ## 一、整体架构（一条主线 + 四资源面 + 两保障面）
@@ -71,7 +71,7 @@ flowchart TB
         VEC["VectorBackend<br/>memory / qdrant / milvus<br/>46 用例"]:::store
         FTS["FTS5 索引<br/>24 用例"]:::store
         DIST["分布式配额<br/>38 用例"]:::store
-        SB["沙箱后端<br/>process / container<br/>59 + 33 + 5 用例"]:::store
+        SB["沙箱后端<br/>process / container<br/>63 + 33 + 5 用例"]:::store
     end
 
     subgraph EXT["⑧ 外部系统（均已真跑验证）"]
@@ -207,7 +207,7 @@ flowchart TB
     V["./verify.sh"]:::done
 
     V --> G1["① 语法编译<br/>106 模块"]:::done
-    V --> G2["② 单元+集成<br/>1602 用例 / 41s"]:::done
+    V --> G2["② 单元+集成<br/>2484 用例 / 41s"]:::done
     V --> G3["③ 契约自洽性"]:::done
     V --> G4["④ 端到端场景<br/>11 场景 / 80 断言"]:::done
     V --> G5["⑤ HTTP 服务面<br/>55 用例"]:::done
@@ -250,7 +250,7 @@ flowchart TB
 
 ```
 106 模块  /  48 测试文件  /  5 脚本  /  60393 行
-1602 用例  /  11 场景  /  80 断言
+2484 用例  /  11 场景  /  80 断言
 必需依赖 5  /  可选依赖 5
 ```
 

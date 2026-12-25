@@ -89,7 +89,7 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 
 | 项 | 要求 | 说明 |
 |---|---|---|
-| Python | **3.14**（实测 3.14.3） | 本仓只在 3.14 上跑过 1602 用例。3.10~3.13 大概率可用（没有 3.14 独有语法），但**没有实测证据**，别把"应该能跑"当"能跑" |
+| Python | **3.14**（实测 3.14.3） | 本仓只在 3.14 上跑过 2484 用例。3.10~3.13 大概率可用（没有 3.14 独有语法），但**没有实测证据**，别把"应该能跑"当"能跑" |
 | 操作系统 | macOS / Linux | `plane/sandbox_tool.py` 在 macOS 上内核拒绝 `RLIMIT_AS`，内存上限实际不生效（`enforceable_rlimits()` 可探测） |
 | 端口 | 默认 8000 | 只监听 `127.0.0.1`；容器/跨机访问必须设 `AGENT_RUNTIME_HOST=0.0.0.0` |
 
@@ -1459,6 +1459,7 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 | Summary 压缩不省 token | 它买的是"早期决议不丢" | 想省钱压 `max_summary_chars` |
 | `resources` 的 cache stampede 未修 | 并发首次读同一 uri 会重复调 reader | 加 singleflight 属改语义，先不动 |
 | Docker 超时清理依赖 daemon 可达 | 正常路径已用 `--cidfile` + 唯一 `--name` + `docker kill` / `docker rm -f`；daemon 本身故障时清理命令会失败，容器仍可能残留 | 失败记录在 `last_cleanup`；先恢复 daemon 再清理。超时不再只杀宿主 CLI（Windows Docker Desktop 实测无孤儿） |
+| nsjail seccomp 是「最小拒绝」策略 | 默认放行其余 syscall，只显式阻断 mount/umount/ptrace/unshare/bpf/keyctl 等 32 个高危 syscall；不是按命令裁剪的严格 allowlist | 需要更严格隔离时通过 `NsjailBackend(seccomp_policy=...)` 传入自定义 Kafel 策略；默认策略失效会被 `available()` 探针拒绝 |
 | tools 固定开销 240 tok 的标定样本有限 | 换模型/网关偏差可能到 5 倍 | 换模型必须重新标定 |
 | `runtime` 族不在 RBAC 家族表里 | 入口准入（`runtime:run`）与能力授权分层 | 明确知道即可 |
 | 评估「挂起 4 小时」用假时钟 | 没有真等 4 小时 | 时间相关逻辑靠假时钟覆盖 |
@@ -1479,5 +1480,5 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 | [`STATUS.md`](STATUS.md) | 全景图、七道门禁现状、模块与用例分布 |
 | [`TOOLS.md`](TOOLS.md) | 工具注册（YAML / MCP）与 `side_effect`/`risk_tier` 选择 |
 | [`../ARCH-CHECKLIST.md`](../ARCH-CHECKLIST.md) | 架构文档逐项落地清单（每项标了模块与测试文件） |
-| [`../verify.sh`](../verify.sh) | 10 道门禁（语法 · 2430 用例 · 契约 · 文档事实 · 配置默认 · 开放项 · 环境变量文档 · 文档新鲜度 · 11 场景 · HTTP），另有可选的集群与 langfuse 两块 |
+| [`../verify.sh`](../verify.sh) | 10 道门禁（语法 · 2484 用例 · 契约 · 文档事实 · 配置默认 · 开放项 · 环境变量文档 · 文档新鲜度 · 11 场景 · HTTP），另有可选的集群与 langfuse 两块 |
 | [`../scripts/smoke.sh`](../scripts/smoke.sh) | 部署后一键冒烟（9 项检查） |
