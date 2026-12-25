@@ -58,9 +58,9 @@
   （`ValueError: current limit exceeds maximum limit`）。实现里是 best-effort：
   设不上就跳过，不让一条尽力项打死整个执行。`enforceable_rlimits()` 可以在
   运行时查询**真实生效**的限制项 —— 别信配置，信探测。
-* `DockerBackend` 杀掉的是宿主侧的 `docker` CLI 进程，不是容器本身；
-  极端情况下容器会活到 `--rm` 的清理路径上。真要做到「超时即容器即死」，
-  需要 `--cidfile` + `docker kill` 兜底（未实现，见 `run` 的注释）。
+* `DockerBackend` 超时后不再只杀宿主侧 `docker` CLI：`run()` 传
+  `--cidfile` + 唯一 `--name`，超时路径用 `docker kill` + `docker rm -f`
+  兜底（best-effort，记录在 `last_cleanup`），避免留下孤儿容器。
 * `NsjailBackend.available()` 只探测 PATH。nsjail 通常需要 root 或
   `kernel.unprivileged_userns_clone`，这些**没有**探测 → 可能出现
   「available() 为真但 run 失败」。
@@ -75,6 +75,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -137,6 +140,12 @@ BASE_ENV: dict[str, str] = {
 
 #: 探测 docker daemon 的超时上限（任务要求 3s）
 DOCKER_INFO_TIMEOUT_MS = 3000
+
+#: 超时后清理容器（docker kill / docker rm -f）的单条命令上限
+DOCKER_CLEANUP_TIMEOUT_MS = 5000
+
+#: 等 Docker CLI 把容器 ID 写进 --cidfile 的上限（超时瞬间可能还没落盘）
+DOCKER_CIDFILE_WAIT_S = 1.0
 
 
 # ══════════════════════════════════════════════════════════════
@@ -561,10 +570,15 @@ class DockerBackend(_BaseBackend):
         self.image = str(image)
         self._which = which if which is not None else shutil.which
         self.info_timeout_ms = int(info_timeout_ms)
+        #: 超时后等 --cidfile 落盘的时长（测试可置 0，生产保留短暂轮询）
+        self.cidfile_wait_s = DOCKER_CIDFILE_WAIT_S
         #: 额外 docker run 参数（硬化项由运维按环境决定，默认不加：
         #: 默认 argv 与文档一字不差，便于审计比对）
         self.extra_flags: tuple[str, ...] = tuple(extra_flags)
         self.last_host_argv: list[str] = []
+        #: 最近一次超时清理的尝试记录（命令/退出码/错误），便于审计——清理是
+        #: best-effort，不能把原始 SandboxTimeout 盖掉，但也不能无声无息。
+        self.last_cleanup: list[dict] = []
 
     # ── 可用性 ────────────────────────────────────────────────
     def available(self) -> bool:
@@ -626,18 +640,28 @@ class DockerBackend(_BaseBackend):
 
     # ── argv 构造（可单独测，不执行）──────────────────────────
     def build_argv(self, argv: Sequence[str], *, cwd: str | None = None,
-                   env: dict | None = None) -> list[str]:
-        """`docker run --rm --network=none -v CWD:/work -w /work --memory=.. --cpus=1 IMG argv...`"""
+                   env: dict | None = None,
+                   cidfile: str | None = None,
+                   container_name: str | None = None) -> list[str]:
+        """`docker run --rm --network=none -v CWD:/work -w /work --memory=.. --cpus=1 IMG argv...`
+
+        `cidfile` / `container_name` 只在 `run()` 的超时兜底路径使用；直接调用
+        `build_argv()` 保持原有 argv 形状，便于审计与既有测试。
+        """
         workdir = os.path.abspath(cwd) if cwd else os.path.abspath(os.getcwd())
         net = "bridge" if getattr(self.policy, "allow_network", False) else "none"
-        cmd: list[str] = [
-            "docker", "run", "--rm",
+        cmd: list[str] = ["docker", "run", "--rm"]
+        if cidfile:
+            cmd.extend(["--cidfile", str(cidfile)])
+        if container_name:
+            cmd.extend(["--name", str(container_name)])
+        cmd.extend([
             f"--network={net}",
             f"--memory={int(self.policy.max_memory_mb)}m",
             "--cpus=1",
             "-v", f"{workdir}:/work",
             "-w", "/work",
-        ]
+        ])
         cmd.extend(self.extra_flags)
         for key, value in sorted((env or {}).items()):
             cmd.extend(["-e", f"{key}={value}"])
@@ -645,28 +669,90 @@ class DockerBackend(_BaseBackend):
         cmd.extend(list(argv))
         return cmd
 
+    @staticmethod
+    def _read_cidfile(path: str, *, wait_s: float = DOCKER_CIDFILE_WAIT_S) -> str | None:
+        """读 `--cidfile`；超时瞬间 Docker CLI 可能还没把它落盘，短暂轮询。"""
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            try:
+                cid = Path(path).read_text(encoding="utf-8").strip()
+            except OSError:
+                cid = ""
+            if cid:
+                return cid
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+
+    def _force_remove_container(self, cidfile: str,
+                                container_name: str | None) -> None:
+        """超时后杀掉并删除容器；任何失败都只记录，不覆盖原始超时异常。
+
+        先 kill 再 rm -f：`docker kill` 让容器立刻停止（`--rm` 随后会删），
+        `docker rm -f` 兜住「kill 失败 / 容器已退出但还没删」的路径。两处都用
+        同一个 id/name，避免误伤别的容器。`docker run` 被杀时 cidfile 可能还
+        没写出来，此时用启动前就确定的 `--name` 兜底。
+        """
+        cid = self._read_cidfile(cidfile, wait_s=self.cidfile_wait_s)
+        ref = cid or container_name
+        self.last_cleanup = []
+        if not ref:
+            self.last_cleanup.append({
+                "cmd": [], "exit_code": None,
+                "error": "no container id or name available for cleanup",
+            })
+            return
+
+        for tail in (("kill", ref), ("rm", "-f", ref)):
+            cmd = ["docker", *tail]
+            record: dict[str, Any] = {"cmd": cmd, "exit_code": None, "error": ""}
+            try:
+                raw = self._execute(cmd, timeout_ms=DOCKER_CLEANUP_TIMEOUT_MS,
+                                    env=dict(BASE_ENV))
+                record["exit_code"] = int(raw.get("exit_code", -1))
+                record["error"] = str(raw.get("stderr") or "").strip()
+            except (SandboxTimeout, SandboxUnavailable, OSError) as exc:
+                record["error"] = str(exc)
+            self.last_cleanup.append(record)
+
     def run(self, argv: Sequence[str], *, cwd: str | None = None,
             timeout_ms: int | None = None,
             env: dict | None = None) -> dict:
         guard_argv(argv, self.policy)
         inner = list(argv)
         ms = int(timeout_ms if timeout_ms is not None else self.policy.timeout_ms)
-        host_argv = self.build_argv(inner, cwd=cwd, env=env)
-        self.last_host_argv = list(host_argv)
+        tmpdir = tempfile.mkdtemp(prefix="turing-docker-")
+        try:
+            cidfile = os.path.join(tmpdir, "container.cid")
+            container_name = f"turing-sbx-{uuid.uuid4().hex[:12]}"
+            host_argv = self.build_argv(inner, cwd=cwd, env=env, cidfile=cidfile,
+                                        container_name=container_name)
+            self.last_host_argv = list(host_argv)
+            self.last_cleanup = []
 
-        started = now_ms()
-        # 注意：超时杀的是宿主侧 docker CLI，不是容器。
-        # 要「超时即容器死」需 --cidfile + docker kill 兜底（未实现，已在模块头声明）。
-        raw = self._execute(host_argv, timeout_ms=ms, env=dict(BASE_ENV), cwd=None)
+            started = now_ms()
+            try:
+                # `_exec_process` 超时会杀掉宿主侧 docker CLI；容器本身仍在跑。
+                # 捕获这个异常，拿 --cidfile 立即 kill/rm，再把原始超时原样抛出。
+                raw = self._execute(host_argv, timeout_ms=ms, env=dict(BASE_ENV), cwd=None)
+            except SandboxTimeout:
+                self._force_remove_container(cidfile, container_name)
+                raise
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
         return self._result(inner, started, raw)
 
 
 class NsjailBackend(_BaseBackend):
-    """内核级隔离（nsjail：命名空间 + seccomp + rlimit + 无 loopback）。
+    """内核级隔离（nsjail：命名空间 + rlimit + 无 loopback）。
 
-    `available()` **只**探测 PATH —— 是否具备 userns/root 权限、seccomp 策略是否
-    被内核允许，都没有探测。这是刻意保守的诚实：宁可 available()=True 而在 run
-    时报错（可观测），也不假装自己知道。
+    **注意**：当前 `build_argv()` 没有传 seccomp policy。WSL2 实测子进程
+    `Seccomp=0`、`NoNewPrivs=1`；强度来自命名空间与 rlimit，不能宣称为
+    「已启用 seccomp」。
+
+    `available()` **只**探测 PATH —— 是否具备 userns/root 权限没有探测。这是
+    刻意保守的诚实：宁可 available()=True 而在 run 时报错（可观测），也不假装
+    自己知道。
     """
 
     name = "nsjail"

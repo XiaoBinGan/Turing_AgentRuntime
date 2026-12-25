@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -91,6 +92,34 @@ class _FakeExec:
         self.kwargs.append(dict(kwargs))
         return {"exit_code": self.exit_code, "stdout": self.stdout,
                 "stderr": self.stderr}
+
+
+class _TimeoutDockerExec:
+    """模拟 `docker run` 超时；可按需写 cidfile / 让清理命令失败。"""
+
+    def __init__(self, *, cid: str = "deadbeef", write_cidfile: bool = True,
+                 fail_cleanup: bool = False) -> None:
+        self.calls: list[list[str]] = []
+        self.kwargs: list[dict] = []
+        self.cid = cid
+        self.write_cidfile = write_cidfile
+        self.fail_cleanup = fail_cleanup
+
+    def __call__(self, argv, **kwargs) -> dict:
+        self.calls.append(list(argv))
+        self.kwargs.append(dict(kwargs))
+        if list(argv)[:2] == ["docker", "run"]:
+            if self.write_cidfile:
+                cidfile = Path(argv[argv.index("--cidfile") + 1])
+                cidfile.write_text(self.cid, encoding="utf-8")
+            raise SandboxTimeout("timeout after 1000ms", argv=argv,
+                                 partial_stdout="partial-out",
+                                 partial_stderr="partial-err")
+        if self.fail_cleanup and list(argv)[1] == "kill":
+            raise SandboxTimeout("cleanup kill timeout", argv=argv)
+        if self.fail_cleanup and list(argv)[1] == "rm":
+            return {"exit_code": 1, "stdout": "", "stderr": "No such container"}
+        return {"exit_code": 0, "stdout": "", "stderr": ""}
 
 
 class _StubBackend:
@@ -388,6 +417,96 @@ class TestDockerBackend(unittest.TestCase):
             box.run(["echo", "; id"])
         with self.assertRaises(PermissionError):
             box.run(["rm", "-rf", "/"])
+
+    def test_11e_docker_run_uses_cidfile_and_unique_name(self) -> None:
+        """每次 run 都带 --cidfile + 唯一 --name；成功后临时文件被清掉。"""
+        fake = _FakeExec()
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box._execute = fake                                  # noqa: SLF001
+
+        box.run(["echo", "hi"])
+        host = fake.calls[0]
+        self.assertEqual(host[:3], ["docker", "run", "--rm"])
+        self.assertIn("--cidfile", host)
+        self.assertIn("--name", host)
+        cidfile = host[host.index("--cidfile") + 1]
+        first_name = host[host.index("--name") + 1]
+        self.assertTrue(first_name.startswith("turing-sbx-"))
+        self.assertFalse(os.path.exists(cidfile), "临时 cidfile 未清理")
+
+        box.run(["echo", "hi"])
+        second = fake.calls[1]
+        self.assertNotEqual(second[second.index("--cidfile") + 1], cidfile)
+        self.assertNotEqual(second[second.index("--name") + 1], first_name)
+
+    def test_11f_docker_timeout_kills_then_removes_container(self) -> None:
+        """超时后按 cidfile 执行 `docker kill` 与 `docker rm -f`，再抛原超时。"""
+        fake = _TimeoutDockerExec()
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box._execute = fake                                  # noqa: SLF001
+
+        with self.assertRaises(SandboxTimeout) as ctx:
+            box.run(["echo", "hi"], timeout_ms=1000)
+
+        self.assertEqual(fake.calls[0][:2], ["docker", "run"])
+        self.assertEqual(fake.calls[1], ["docker", "kill", "deadbeef"])
+        self.assertEqual(fake.calls[2], ["docker", "rm", "-f", "deadbeef"])
+        self.assertEqual([r["exit_code"] for r in box.last_cleanup], [0, 0])
+        self.assertEqual(ctx.exception.partial_stdout, "partial-out")
+        self.assertEqual(ctx.exception.partial_stderr, "partial-err")
+
+    def test_11g_docker_cleanup_failures_never_mask_timeout(self) -> None:
+        """kill 超时 / rm 失败都要记录，但原始 SandboxTimeout 必须原样上抛。"""
+        fake = _TimeoutDockerExec(fail_cleanup=True)
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box._execute = fake                                  # noqa: SLF001
+
+        with self.assertRaises(SandboxTimeout) as ctx:
+            box.run(["echo", "hi"], timeout_ms=1000)
+
+        self.assertEqual(len(fake.calls), 3, "kill 失败后仍必须尝试 rm -f")
+        self.assertEqual(fake.calls[2], ["docker", "rm", "-f", "deadbeef"])
+        self.assertEqual(len(box.last_cleanup), 2)
+        self.assertTrue(box.last_cleanup[0]["error"])
+        self.assertEqual(box.last_cleanup[1]["exit_code"], 1)
+        self.assertEqual(ctx.exception.partial_stdout, "partial-out")
+        self.assertIn("timeout after 1000ms", str(ctx.exception))
+
+    def test_11h_docker_cidfile_missing_falls_back_to_name(self) -> None:
+        """极早超时导致 cidfile 没落盘 → 用启动前生成的 --name 兜底清理。"""
+        fake = _TimeoutDockerExec(write_cidfile=False)
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box.cidfile_wait_s = 0.0
+        box._execute = fake                                  # noqa: SLF001
+
+        with self.assertRaises(SandboxTimeout):
+            box.run(["echo", "hi"], timeout_ms=1000)
+
+        host = fake.calls[0]
+        name = host[host.index("--name") + 1]
+        self.assertEqual(fake.calls[1], ["docker", "kill", name])
+        self.assertEqual(fake.calls[2], ["docker", "rm", "-f", name])
+
+    @unittest.skipUnless(os.environ.get("TURING_DOCKER_E2E") == "1",
+                         "设置 TURING_DOCKER_E2E=1 才跑真实 Docker 生命周期")
+    def test_11i_real_docker_timeout_leaves_no_container(self) -> None:
+        """真实 Docker：超时后宿主 docker CLI 被杀，容器也必须被 kill/rm。"""
+        policy = SandboxPolicy(allowed_commands=("python3",), timeout_ms=1500)
+        box = DockerBackend(policy=policy)
+        if not box.available():
+            self.skipTest(f"Docker 不可用：{box.reason}")
+
+        with self.assertRaises(SandboxTimeout):
+            box.run(["python3", "-c", "__import__('time').sleep(30)"],
+                    timeout_ms=1500)
+
+        host = box.last_host_argv
+        name = host[host.index("--name") + 1]
+        check = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"name=^{name}$"],
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(check.stdout.strip(), "", f"超时后留下孤儿容器 {name}")
 
 
 # ══════════════════════════════════════════════════════════════

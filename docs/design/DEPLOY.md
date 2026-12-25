@@ -1458,7 +1458,7 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 | 指标 flush 只在关停时渲染一次 | 没有 pushgateway/OTLP 导出，持久化靠 Prometheus 抓取 | 抓取间隔要短于进程寿命 |
 | Summary 压缩不省 token | 它买的是"早期决议不丢" | 想省钱压 `max_summary_chars` |
 | `resources` 的 cache stampede 未修 | 并发首次读同一 uri 会重复调 reader | 加 singleflight 属改语义，先不动 |
-| Docker 超时杀的是宿主 CLI | 容器可能活到 `--rm` 清理 | 要"超时即容器死"需 `--cidfile` + `docker kill` |
+| Docker 超时清理依赖 daemon 可达 | 正常路径已用 `--cidfile` + 唯一 `--name` + `docker kill` / `docker rm -f`；daemon 本身故障时清理命令会失败，容器仍可能残留 | 失败记录在 `last_cleanup`；先恢复 daemon 再清理。超时不再只杀宿主 CLI（Windows Docker Desktop 实测无孤儿） |
 | tools 固定开销 240 tok 的标定样本有限 | 换模型/网关偏差可能到 5 倍 | 换模型必须重新标定 |
 | `runtime` 族不在 RBAC 家族表里 | 入口准入（`runtime:run`）与能力授权分层 | 明确知道即可 |
 | 评估「挂起 4 小时」用假时钟 | 没有真等 4 小时 | 时间相关逻辑靠假时钟覆盖 |
