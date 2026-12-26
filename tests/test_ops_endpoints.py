@@ -51,9 +51,9 @@ class _WithTools(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp()
-        pathlib.Path(self.tmp, "mytools.py").write_text(TOOLS_PY)
+        pathlib.Path(self.tmp, "mytools.py").write_text(TOOLS_PY, encoding="utf-8")
         self.yaml = pathlib.Path(self.tmp, "tools.yaml")
-        self.yaml.write_text(YAML_BASE)
+        self.yaml.write_text(YAML_BASE, encoding="utf-8")
         if self.tmp not in sys.path:
             sys.path.insert(0, self.tmp)
         self.gateway = serve.build_gateway_from_env(
@@ -127,7 +127,7 @@ class TestReloadEndpoint(_WithTools):
     description: 新增
     import: "mytools:extra"
     side_effect: read_only
-''')
+''', encoding="utf-8")
         response = self.client.post("/v1/admin/tools/reload", headers=self.auth)
         self.assertEqual(response.status_code, 200)
         diff = response.json()["diff"]
@@ -137,7 +137,7 @@ class TestReloadEndpoint(_WithTools):
 
     def test_reload_removes_tool(self) -> None:
         one = YAML_BASE.split("  - name: send")[0]
-        self.yaml.write_text(one)
+        self.yaml.write_text(one, encoding="utf-8")
         response = self.client.post("/v1/admin/tools/reload", headers=self.auth)
         self.assertEqual(response.json()["diff"]["removed"], ["send"])
         names = [t["name"] for t in self.client.get("/v1/tools").json()["tools"]]
@@ -149,7 +149,7 @@ class TestReloadEndpoint(_WithTools):
         换上一张坏表的后果是"改配置"变成"停服" —— 保留旧表，
         服务继续用上一份能工作的工具集。
         """
-        self.yaml.write_text("tools: [broken")
+        self.yaml.write_text("tools: [broken", encoding="utf-8")
         response = self.client.post("/v1/admin/tools/reload", headers=self.auth)
         self.assertEqual(response.status_code, 422)
         self.assertIn("旧工具表保持不动", response.json()["note"])
@@ -301,7 +301,7 @@ class TestToolsThreeStates(_WithTools):
 
     def test_configured_but_empty_is_a_warning(self) -> None:
         empty = pathlib.Path(self.tmp, "empty.yaml")
-        empty.write_text("version: 1\ntools: []\n")
+        empty.write_text("version: 1\ntools: []\n", encoding="utf-8")
         body = self._client_for({"AGENT_RUNTIME_TOOLS": str(empty)}).get("/v1/tools").json()
         self.assertEqual(body["count"], 0)
         self.assertTrue(body.get("configured"))

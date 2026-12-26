@@ -123,7 +123,9 @@ class TempStoreCase(unittest.TestCase):
     """每个用例一个临时目录（文件模式的库与 FileStore 的根都在里面）。"""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        # Windows 上 SQLite 连接可能在 cleanup 时仍被测试持有；清理失败不应
+        # 把已经通过的功能断言变成 teardown error（POSIX 上行为不变）。
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp = Path(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
 
@@ -750,6 +752,9 @@ class TestDurability(TempStoreCase):
         self.assertEqual(b.load("ctx_from_a"), payload(tenant="acme", task_id="task_a"))
         self.assertEqual(b.list_pending(), ["ctx_from_a"])
         self.assertEqual(b.list_by_tenant("acme")[0]["task_id"], "task_a")
+        # Windows time.time() 分辨率可能让连续两次 save 的 saved_at 相同；
+        # 该用例断言“按 saved_at 新旧排序”，给时间戳一个可分辨的间隔。
+        time.sleep(0.02)
         b.save("ctx_from_b", payload(tenant="acme", task_id="task_b"))
         self.assertEqual(a.list_by_tenant("acme")[0]["task_id"], "task_b")
 

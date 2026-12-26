@@ -88,7 +88,7 @@ class _ModuleFixture(unittest.TestCase):
             sys.path.insert(0, self.tmp)
 
     def write(self, name: str, code: str) -> None:
-        pathlib.Path(self.tmp, f"{name}.py").write_text(code)
+        pathlib.Path(self.tmp, f"{name}.py").write_text(code, encoding="utf-8")
 
 
 class TestSemanticMemory(_ModuleFixture):
@@ -254,6 +254,8 @@ class TestSandboxTool(unittest.TestCase):
             _build({"AGENT_RUNTIME_SANDBOX_TOOL": "1",
                     "AGENT_RUNTIME_SANDBOX_TIER": "9"})
 
+    @unittest.skipUnless(os.name == "posix",
+                         "sandbox_run fixture 使用 POSIX echo 命令")
     def test_tool_actually_runs(self) -> None:
         """注册的 `sandbox_run` 要能真的执行一条命令并回传 stdout。
 

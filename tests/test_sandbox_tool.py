@@ -40,6 +40,9 @@ from plane.sandbox_tool import (
     sandbox_handler,
 )
 
+_POSIX_SANDBOX = unittest.skipUnless(
+    os.name == "posix", "sandbox fixture 使用 POSIX 外部命令/进程组")
+
 
 class SandboxToolTestBase(unittest.TestCase):
     """每个用例独立的 artifact 目录 + 一个装好 sandbox_run 的 registry。"""
@@ -100,6 +103,7 @@ class TestRegistration(SandboxToolTestBase):
 # 2-5. handler 的执行语义（不经 Dispatcher，直接测 fn）
 # ══════════════════════════════════════════════════════════════
 class TestHandlerSemantics(SandboxToolTestBase):
+    @_POSIX_SANDBOX
     def test_04_allowlisted_command_runs(self) -> None:
         out = self.fn({"argv": ["echo", "hi"]}, self.ctx())
         self.assertEqual(out["exit_code"], 0)
@@ -139,11 +143,13 @@ class TestHandlerSemantics(SandboxToolTestBase):
                 with self.assertRaises(ValueError):
                     self.fn(args, self.ctx())
 
+    @_POSIX_SANDBOX
     def test_08_path_qualified_executable_rejected(self) -> None:
         # 白名单按 basename 比对，不能让 /tmp/ls 这种同名任意路径进来
         with self.assertRaises(PermissionError):
             self.fn({"argv": ["./echo", "hi"]}, self.ctx())
 
+    @_POSIX_SANDBOX
     def test_09_timeout_raises_timeout_error(self) -> None:
         slow = sandbox_handler(allowed_commands=["sleep"], timeout_ms=120)
         with self.assertRaises(TimeoutError):
@@ -237,6 +243,7 @@ class TestDispatcherIntegration(SandboxToolTestBase):
         self.assertIsNone(out.result, "未批准绝不能有结果")
         self.assertEqual(d.denied_log[-1]["kind"], "needs_confirmation")
 
+    @_POSIX_SANDBOX
     def test_18_approved_t2_executes(self) -> None:
         d = self.dispatcher()
         args = {"argv": ["echo", "hi"]}
@@ -247,6 +254,7 @@ class TestDispatcherIntegration(SandboxToolTestBase):
         self.assertEqual(out.result.payload["exit_code"], 0)
         self.assertEqual(out.result.tool, "sandbox_run")
 
+    @_POSIX_SANDBOX
     def test_19_approval_is_bound_to_args_hash(self) -> None:
         d = self.dispatcher()
         approved_args = {"argv": ["echo", "hi"]}
@@ -256,6 +264,7 @@ class TestDispatcherIntegration(SandboxToolTestBase):
         other = {"argv": ["echo", "hi", "there"]}
         self.assertEqual(d.invoke("sandbox_run", other, e).kind, "needs_confirmation")
 
+    @_POSIX_SANDBOX
     def test_20_non_idempotent_runs_every_time(self) -> None:
         reg = ToolRegistry()
         calls: list[str] = []
@@ -314,6 +323,7 @@ class TestDispatcherIntegration(SandboxToolTestBase):
         self.assertEqual(out.kind, "denied")
         self.assertIn("policy", out.reason)
 
+    @_POSIX_SANDBOX
     def test_25_handler_error_becomes_failed(self) -> None:
         """handler 抛异常 → failed。
 
@@ -338,6 +348,7 @@ class TestDispatcherIntegration(SandboxToolTestBase):
         self.assertIn("invalid args", out.reason)
         self.assertIn("argv", out.reason)
 
+    @_POSIX_SANDBOX
     def test_26_dispatcher_own_timeout_guard(self) -> None:
         # handler 的子进程超时设很长，让 Dispatcher 的 future 超时先触发
         reg = ToolRegistry()
@@ -351,6 +362,7 @@ class TestDispatcherIntegration(SandboxToolTestBase):
         self.assertEqual(out.kind, "timeout")
         self.assertTrue(out.retryable)
 
+    @_POSIX_SANDBOX
     def test_27_per_turn_limit_enforced(self) -> None:
         d = self.dispatcher()
         args = {"argv": ["echo", "hi"]}
@@ -432,6 +444,7 @@ class TestDemoRegistryAndParity(unittest.TestCase):
         self.assertEqual(out.kind, "denied", "T3 不可确认，只能拒绝")
         self.assertIn("critical", out.reason)
 
+    @_POSIX_SANDBOX
     def test_32_gate_parity_with_w3_sandbox(self) -> None:
         """HandlerSandbox.gate 与 W3 SubprocessSandbox.run 的判定必须一致。
 

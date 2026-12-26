@@ -262,6 +262,8 @@ class TestDispatcherEndToEnd(TransportCase):
 # ⑦~⑮ 生命周期 / 故障模式
 # ══════════════════════════════════════════════════════════════
 class TestLifecycle(TransportCase):
+    @unittest.skipUnless(os.name == "posix",
+                         "MCP 子进程生命周期依赖 POSIX 信号语义")
     def test_07_process_gone_after_stop(self):
         """⑦ `stop()` 之后：子进程真的没了、线程真的退了、会话不可再用。"""
         conn = self.started()
@@ -303,6 +305,8 @@ class TestLifecycle(TransportCase):
         never_started.stop()            # 没 start 就 stop：幂等
         never_started.stop()
 
+    @unittest.skipUnless(os.name == "posix",
+                         "MCP 启动超时清理依赖 POSIX SIGKILL")
     def test_10_startup_timeout(self):
         """⑩ 子进程起得来但永不握手 → `MCPTransportError`（**不是挂死**），且进程被杀。"""
         conn = StdioMCPConnection(
@@ -334,6 +338,8 @@ class TestLifecycle(TransportCase):
         self.assertIn("FileNotFoundError", message)
         self.assertFalse(conn.started)
 
+    @unittest.skipUnless(os.name == "posix",
+                         "MCP server 崩溃恢复依赖 POSIX 子进程语义")
     def test_12_server_crash_then_call_errors(self):
         """⑫ 运行中 server 崩掉 → `call()` 明确报「进程已退出 exit=9」+ stderr 末尾。"""
         # **按次数触发，不按时间**：`DIE_AFTER_S=0.4` 在整套件跑时（CPU 争抢）
@@ -459,6 +465,8 @@ class TestTransportExtras(TransportCase):
         self.assertTrue(created["id"].startswith("ENV-"), created)
         self.assertIn("label='ENV-'", conn.stderr_text())
 
+    @unittest.skipUnless(os.name == "posix",
+                         "MCP 退出清理断言依赖 POSIX 子进程语义")
     def test_20_context_manager_stops_on_exit(self):
         """⑳ `with` 退出即停：出块之后进程已死（调用方忘了 stop 也不会留孤儿）。"""
         with self.make() as conn:
@@ -467,6 +475,8 @@ class TestTransportExtras(TransportCase):
         self.assertIsNotNone(conn.poll())
         self.assertFalse(conn.is_pid_alive())
 
+    @unittest.skipUnless(os.name == "posix",
+                         "MCP 并发子进程测试依赖 POSIX 事件循环语义")
     def test_21_concurrent_calls_share_one_loop(self):
         """㉑ 多线程并发调用同一个连接：全靠一个后台 loop 投递，结果不串。"""
         conn = self.started()
@@ -502,6 +512,8 @@ class TestTransportExtras(TransportCase):
         # 同一个连接被两个消费方（bridge + conn.call）共用，互不打断
         self.assertEqual(result_json(conn.call("get_note", {"id": "r"}))["text"], "note-r")
 
+    @unittest.skipUnless(os.name == "posix",
+                         "MCP 双连接隔离测试依赖 POSIX 子进程语义")
     def test_24_two_connections_keep_distinct_processes(self):
         """㉔ 同时起两个 server：进程句柄各归各，停一个不影响另一个。
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 import serve
 
@@ -42,7 +43,7 @@ class TestStoreEnvNames(unittest.TestCase):
         """`file` + `STORE_PATH` 必须真的用那个路径（原来会被静默忽略）。"""
         st, log = _store({"AGENT_RUNTIME_STORE": "file",
                           "AGENT_RUNTIME_STORE_PATH": "/tmp/turing-test-root"})
-        self.assertEqual(str(st.root), "/tmp/turing-test-root")
+        self.assertEqual(str(st.root), str(Path("/tmp/turing-test-root")))
         self.assertTrue(log.has("store.env_alias"), "用了别名却不留痕")
 
     def test_sqlite_root_is_reported_as_ignored(self) -> None:
@@ -59,7 +60,7 @@ class TestStoreEnvNames(unittest.TestCase):
         st, log = _store({"AGENT_RUNTIME_STORE": "sqlite",
                           "AGENT_RUNTIME_STORE_PATH": "/tmp/turing-test.db",
                           "AGENT_RUNTIME_STORE_ROOT": "/data"})
-        self.assertEqual(str(st.path), "/tmp/turing-test.db")
+        self.assertEqual(str(st.path), str(Path("/tmp/turing-test.db")))
         self.assertFalse(log.has("store.env_ignored"))
 
     def test_memory_store_says_nothing(self) -> None:

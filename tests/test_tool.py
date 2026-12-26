@@ -390,12 +390,16 @@ class TestNormalizerDedupe(ToolTestBase):
 # ⑬⑭ 沙箱
 # ══════════════════════════════════════════════════════════════
 class TestSandbox(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix",
+                         "SubprocessSandbox 用例依赖 POSIX echo 命令")
     def test_runs_allowlisted_command(self):
         out = SubprocessSandbox().run(["echo", "hello"])
         self.assertEqual(out["exit_code"], 0)
         self.assertIn("hello", out["stdout"])
         self.assertIn("duration_ms", out)
 
+    @unittest.skipUnless(os.name == "posix",
+                         "路径限定断言使用 /bin/echo（POSIX 路径）")
     def test_not_allowlisted_raises(self):
         sb = SubprocessSandbox()
         with self.assertRaises(PermissionError):
@@ -416,6 +420,8 @@ class TestSandbox(unittest.TestCase):
             with self.assertRaises(PermissionError, msg=str(argv)):
                 sb.run(argv)
 
+    @unittest.skipUnless(os.name == "posix",
+                         "SubprocessSandbox 截断用例依赖 POSIX echo 命令")
     def test_output_truncated(self):
         sb = SubprocessSandbox()
         out = sb.run(["echo", "y" * 20000])
