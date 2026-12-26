@@ -167,16 +167,50 @@ NSJAIL_PROBE_TIME_LIMIT_S = 3
 #: 采用 DEFAULT ALLOW + 高危 syscall ERRNO(1) 的“最小拒绝”策略：默认白名单命令
 #: （echo/ls/cat/python3/git/grep）需要的 syscall 全部放行，同时阻断沙箱逃逸/
 #: 内核攻击面。Kafel 的 amd64 表里卸载 syscall 名为 `umount`（不是 umount2）。
-#: 需要更严格的 allowlist 时，调用方可通过 `seccomp_policy=` 传入自己的策略。
-NSJAIL_SECCOMP_POLICY = (
-    "ERRNO(1) { mount, umount, pivot_root, chroot, unshare, setns, ptrace, "
+#: x86_64 上额外补齐 x32 ABI 的对应编号，否则 `DEFAULT ALLOW` 会放行
+#: x32 clone/unshare/ptrace/mount 等（x32 与 x86_64 共享 AUDIT_ARCH_X86_64，
+#: syscall 号带 0x40000000 位）。需要更严格的 allowlist 时，调用方可通过
+#: `seccomp_policy=` 传入自己的策略。
+_NSJAIL_DENY_SYSCALLS = (
+    "mount, umount, pivot_root, chroot, unshare, setns, ptrace, "
     "process_vm_readv, process_vm_writev, reboot, kexec_load, kexec_file_load, "
     "init_module, finit_module, delete_module, swapon, swapoff, bpf, "
     "perf_event_open, keyctl, add_key, request_key, open_by_handle_at, "
     "userfaultfd, io_uring_setup, io_uring_enter, io_uring_register, "
-    "mount_setattr, move_mount, fsmount, open_tree, name_to_handle_at } "
-    "DEFAULT ALLOW"
+    "mount_setattr, move_mount, fsmount, open_tree, name_to_handle_at"
 )
+
+#: 上述 32 个原生拒绝项的 x32 编号（来自 asm/unistd_x32.h；注意不是所有编号
+#: 都等于原生 nr | 0x40000000，例如 x32 ptrace=0x40000209）。
+_NSJAIL_X32_DENY_SYSCALLS = (
+    0x400000A5, 0x400000A6, 0x4000009B, 0x400000A1,
+    0x40000110, 0x40000134, 0x40000209, 0x4000021B, 0x4000021C,
+    0x400000A9, 0x40000210, 0x40000140, 0x400000AF, 0x40000139,
+    0x400000B0, 0x400000A7, 0x400000A8, 0x40000141, 0x4000012A,
+    0x400000FA, 0x400000F8, 0x400000F9, 0x40000130, 0x40000143,
+    0x400001A9, 0x400001AA, 0x400001AB, 0x400001BA, 0x400001AD,
+    0x400001B0, 0x400001AC, 0x4000012F,
+)
+
+
+def _nsjail_seccomp_policy(machine: str | None = None) -> str:
+    """默认 denylist；x86_64 上补齐 x32 编号与 x32 clone/clone3 规则。"""
+    arch = str(machine if machine is not None else platform.machine()).lower()
+    rules = _NSJAIL_DENY_SYSCALLS
+    if arch in ("x86_64", "amd64"):
+        rules += ", " + ", ".join(
+            f"SYSCALL[0x{number:x}]" for number in _NSJAIL_X32_DENY_SYSCALLS)
+        return (
+            f"ERRNO(1) {{ {rules} }}\n"
+            "ERRNO(38) { SYSCALL[0x400001b3] }\n"   # x32 clone3 → ENOSYS
+            "ERRNO(1) { SYSCALL[0x40000038](xflags) { "
+            "(xflags & 0x7e020080) != 0 } }\n"     # x32 clone namespace flags
+            "DEFAULT ALLOW"
+        )
+    return f"ERRNO(1) {{ {rules} }} DEFAULT ALLOW"
+
+
+NSJAIL_SECCOMP_POLICY = _nsjail_seccomp_policy()
 
 #: 可选的严格 allowlist profile：默认拒绝（EPERM），只放行按架构实测的最小 syscall 集
 #:（x86_64: 41 个，aarch64: 44 个；GLIBC/syscall 表差异见函数注释与部署文档）。

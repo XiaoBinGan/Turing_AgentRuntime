@@ -7,7 +7,7 @@
 
 **当前状态：0 个 🔴，0 个 ⚠️。**
 
-最后更新：全部完成（2490 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
+最后更新：全部完成（2492 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
 
 **生产化加固（第二轮）**：并发安全 · SQLite 持久化 · 真实语义召回 · 隔离后端 SPI —— 见文末「生产化加固」。
 
@@ -195,14 +195,14 @@
 | 并发安全（gateway / resources / blackboard 加锁） | ✅ | 同上 | `test_concurrency.py` 17 例（含 4 条负向对照） |
 | 真实持久化（WAL + 事务 + 按租户查询） | ✅ | `core/sqlite_store.py` | `test_sqlite_store.py` 70 例 |
 | 真实语义召回（Embedding SPI + 降级记账） | ✅ | `adapters/embeddings.py` `plane/semantic.py` | `test_embeddings.py` 55 例；真实网关 hit@1 1/5→4/5 |
-| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 69 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 107 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp/strict allowlist 真跑 + Docker 孤儿 GC 真跑 |
+| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 71 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 109 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp/strict allowlist/x32 真跑 + Docker 孤儿 GC 真跑 |
 | 多模型 token 标定 | ✅ | `builder.TokenProfile.tool_overhead_fixed` | 4 模型实测：中文高估 1.44~1.57x、tools 开销 51~274 |
 
 ## 完工判据
 
 `./verify.sh` 全绿 **且** 本清单不再有 🔴 / ⚠️ **且** README 与两份架构文档同步。
 
-当前：**2490 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
+当前：**2492 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
 
 
 ---
@@ -1039,4 +1039,22 @@ WSL2 与 Windows Docker Desktop 的真实 E2E 均通过：旧 exited 标签订�
 带同一标签的 running 容器保留；mock 覆盖过滤、dry-run 与 daemon 失败。
 
 测试：沙箱 107 例（69+33+5，4 个 E2E 默认跳过）；全量 2490；WSL2 `verify.sh`
+10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。
+
+---
+
+## 第三十三轮：x32 ABI seccomp 旁路修补（+2 用例）
+
+WSL2 内核 `CONFIG_X86_X32_ABI=y`，x32 syscall 与 x86_64 共享
+`AUDIT_ARCH_X86_64` 但编号带 `0x40000000`；默认 `DEFAULT ALLOW` 的原生名规则
+会放行 x32 clone/unshare/ptrace/mount 等。`_nsjail_seccomp_policy(machine)` 在
+x86_64 上补 32 个 x32 对应编号（来自 `asm/unistd_x32.h`，并非全部 `nr | bit`），
+并对 x32 clone 做 namespace flags 过滤（0x40000038，掩码 0x7e020080）、x32
+clone3 返回 ENOSYS（0x400001b3）。aarch64 不加 x32 规则；strict 不变。
+
+WSL2 实测：x32 getpid 返回当前 pid；x32 unshare/ptrace EPERM；x32
+`clone(CLONE_NEWUSER)` 默认策略 EPERM，关闭 seccomp 对照 ret=2；x32 clone3
+默认策略 ENOSYS，关闭 seccomp 对照 ret=2；原生默认/严格 E2E 回归通过。
+
+测试：沙箱 109 例（71+33+5，5 个 E2E 默认跳过）；全量 2492；WSL2 `verify.sh`
 10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。

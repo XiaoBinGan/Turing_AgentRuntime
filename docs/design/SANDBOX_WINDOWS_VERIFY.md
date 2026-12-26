@@ -33,9 +33,9 @@
 | 环境 | 沙箱三件套 | 全量 / verify.sh |
 |---|---|---|
 | WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
-| WSL2 Ubuntu（P2-B 后） | `Ran 107 tests ... OK (skipped=4)` | `verify.sh`：`Ran 2490 tests`，10 道门禁全绿 |
+| WSL2 Ubuntu（P3 后） | `Ran 109 tests ... OK (skipped=5)` | `verify.sh`：`Ran 2492 tests`，10 道门禁全绿 |
 | Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
-| Windows 原生（P0 + P1 + P2-B 后） | `Ran 107 tests`：0 failures / 0 errors / 28 skipped | `Ran 2490 tests`：0 failures / 0 errors / 43 skipped；`check_readme_facts` 9/9 通过 |
+| Windows 原生（P0 + P1 + P2-B + P3 后） | `Ran 109 tests`：0 failures / 0 errors / 29 skipped | `Ran 2492 tests`：0 failures / 0 errors / 44 skipped；`check_readme_facts` 9/9 通过 |
 
 Windows 原生原有失败来自测试本身使用 POSIX 语义（外部 `echo`、`/bin/echo`、`sleep`、
 `/tmp`、POSIX 进程组、SIGKILL 等）。P0 适配后 Windows 原生全量为
@@ -315,11 +315,9 @@ WSL2 实测（glibc 2.35 / Python 3.10.12 / git 2.34.1）：
 clone(2) 的取舍；依赖 clone3 独有特性的程序会失败。`clone`/`unshare` 的
 namespace flags 参数过滤已实测，`setns` 全拒。
 
-默认的 `DEFAULT ALLOW` 策略还存在 x32 ABI 旁路：x32 `clone`/`clone3`/`unshare`
-使用 `0x40000000 | nr` 编号，可能绕过只按原生 syscall 名写的拒绝规则（agent09
-实测 x32 `CLONE_NEWUSER` 可成功）。严格 allowlist 用 `DEFAULT ERRNO(1)`，未列出的
-x32 syscall 默认被拒，不受该旁路影响；默认策略按“行为不变”要求未改，x32 补丁
-需要单独立项。
+x32 ABI 旁路已在 P3 修复：x86_64 默认策略补了 32 个 x32 对应编号、x32 clone
+namespace flags 过滤与 x32 clone3 ENOSYS；aarch64 不加 x32 规则。严格 allowlist
+本来就用 `DEFAULT ERRNO(1)`，未列出的 x32 syscall 默认被拒。详见下方 P3。
 
 测试：沙箱 103 例（65+33+5，3 个 E2E 默认跳过）；全量 2486；WSL2 `verify.sh`
 10 道门禁全绿。
@@ -341,6 +339,35 @@ x32 syscall 默认被拒，不受该旁路影响；默认策略按“行为不�
 
 测试：沙箱 107 例（69+33+5，4 个 E2E 默认跳过）；全量 2490；WSL2 `verify.sh`
 10 道门禁全绿。性能数据另见 `SANDBOX_PERF.md`。
+
+## P3：x32 ABI 旁路修补
+
+WSL2 内核 `/proc/config.gz`：`CONFIG_X86_X32_ABI=y`。x32 syscall 与 x86_64
+共享 `AUDIT_ARCH_X86_64`，但编号带 `0x40000000` 位，原先只写原生 syscall 名的
+`DEFAULT ALLOW` 规则会放行 x32 版本。修复：
+
+- 新增 `_nsjail_seccomp_policy(machine=...)`：x86_64 在默认 denylist 中追加
+  32 个 x32 对应编号（来自 `asm/unistd_x32.h`，不是简单 `nr | 0x40000000`；
+  例如 x32 ptrace 为 `0x40000209`、process_vm_readv 为 `0x4000021b`）；
+  另加 x32 `clone` 的 namespace flags 过滤（`0x40000038`，掩码 `0x7e020080`）
+  和 x32 `clone3` → ENOSYS（`0x400001b3`）。aarch64 不加 x32 规则；
+  默认原生 syscall 行为与 strict allowlist 不变。
+- WSL2 实测：
+  - 默认策略下 x32 `getpid` 返回当前 pid；x32 `unshare(CLONE_NEWUSER)`、
+    x32 `ptrace(PTRACE_TRACEME)` 均返回 `-1 errno=1`；
+  - x32 `clone(CLONE_NEWUSER)`：默认策略 `-1 errno=1`，关闭 seccomp 对照
+    `ret=2 errno=0`；
+  - x32 `clone3(CLONE_NEWUSER)`：默认策略 `-1 errno=38`（ENOSYS），关闭
+    seccomp 对照 `ret=2 errno=0`；
+  - 原生 `TURING_NSJAIL_SECCOMP_E2E=1` 与
+    `TURING_NSJAIL_STRICT_SECCOMP_E2E=1` 回归均通过（默认/严格策略六命令仍 exit 0）。
+- 测试：`test_13i` 验证 x86_64 加 x32 规则、aarch64 不加；`test_13j` 是
+  `TURING_NSJAIL_X32_E2E=1` 门控的真实 WSL2 x32 unshare/ptrace 用例。
+  沙箱 109 例（71+33+5，5 个 E2E 默认跳过）；全量 2492；`verify.sh` 10 道门禁全绿。
+- 限制：未逐一执行全部 32 个 x32 编号的运行时用例（编号映射来自头文件，选测
+  getpid/unshare/ptrace/clone/clone3）；默认策略仍允许原生 clone（行为不变），
+  只对 x32 clone 做 namespace flags 过滤；x32 ABI 是遗留 ABI，长期建议关闭内核
+  x32 支持或使用 strict allowlist。
 
 ## 本次代码修复
 
