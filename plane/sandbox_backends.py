@@ -93,6 +93,7 @@ __all__ = [
     "DEFAULT_DOCKER_IMAGE",
     "DEFAULT_PREFER",
     "NSJAIL_SECCOMP_POLICY",
+    "NSJAIL_STRICT_SECCOMP_POLICY",
     "SHELL_META",
     "STRENGTH_RANK",
     "BackendSelector",
@@ -166,6 +167,24 @@ NSJAIL_SECCOMP_POLICY = (
     "userfaultfd, io_uring_setup, io_uring_enter, io_uring_register, "
     "mount_setattr, move_mount, fsmount, open_tree, name_to_handle_at } "
     "DEFAULT ALLOW"
+)
+
+#: 可选的严格 allowlist profile：默认拒绝（EPERM），只放行 41 个实测 syscall。
+#: 覆盖 echo/ls/cat/python3/grep/git 的简单非交互调用（WSL2 / glibc 2.35 实测），
+#: 以及 PR_GET_SECCOMP/NoNewPrivs 探针。不是通用 shell 策略；复杂命令需要扩展。
+#: clone/unshare 的 namespace flags 用 Kafel 参数过滤阻断；clone3 统一 ENOSYS，
+#: 让 glibc 回退到 clone(2)（pthread_create 实测仍可用）。默认策略不启用本 profile。
+NSJAIL_STRICT_SECCOMP_POLICY = (
+    "DEFAULT ERRNO(1)\n"
+    "ERRNO(38) { clone3 }\n"
+    "ERRNO(1) { clone { (clone_flags & 0x7e020080) != 0 }, "
+    "unshare { (unshare_flags & 0x7e020080) != 0 }, setns }\n"
+    "ALLOW { access, arch_prctl, brk, clone, close, dup, execve, exit, exit_group, "
+    "fadvise64, fcntl, futex, getcwd, getdents64, getegid, geteuid, getgid, "
+    "getrandom, getuid, ioctl, lseek, mmap, mprotect, munmap, newfstatat, "
+    "openat, pread64, prctl, prlimit64, read, readlink, rseq, rt_sigaction, "
+    "set_robust_list, set_tid_address, sigaltstack, statfs, statx, sysinfo, "
+    "unshare, write }\n"
 )
 
 
@@ -770,7 +789,9 @@ class NsjailBackend(_BaseBackend):
     **seccomp 默认开启**：`NSJAIL_SECCOMP_POLICY` 用 Kafel 的
     `DEFAULT ALLOW` + `ERRNO(1)` 阻断 mount/umount/ptrace/unshare 等高危 syscall，
     默认白名单命令需要的 syscall 放行。WSL2 实测子进程 `PR_GET_SECCOMP=2`、
-    `NoNewPrivs=1`。传 `seccomp_policy=None` 可关闭（用于对比/排障，不推荐）。
+    `NoNewPrivs=1`。严格 allowlist 通过 `seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY`
+    显式选择（覆盖范围见常量注释）；默认策略不受影响。传 `seccomp_policy=None`
+    可关闭（用于对比/排障，不推荐）。
 
     `available()` 先查 PATH，再跑一次最小真实探针（`echo ok`），覆盖 userns/root
     权限不足导致「PATH 有、run 必失败」的情况；探针带同一 seccomp 策略，策略被

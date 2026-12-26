@@ -33,9 +33,9 @@
 | 环境 | 沙箱三件套 | 全量 / verify.sh |
 |---|---|---|
 | WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
-| WSL2 Ubuntu（第三轮后） | `Ran 101 tests ... OK (skipped=2)` | `verify.sh`：`Ran 2484 tests`，10 道门禁全绿 |
+| WSL2 Ubuntu（P1 后） | `Ran 103 tests ... OK (skipped=3)` | `verify.sh`：`Ran 2486 tests`，10 道门禁全绿 |
 | Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
-| Windows 原生（P0 适配后） | `Ran 101 tests`：0 failures / 0 errors / 26 skipped | `Ran 2484 tests`：0 failures / 0 errors / 41 skipped；`check_readme_facts` 9/9 通过 |
+| Windows 原生（P0 + P1 后） | `Ran 103 tests`：0 failures / 0 errors / 27 skipped | `Ran 2486 tests`：0 failures / 0 errors / 42 skipped；`check_readme_facts` 9/9 通过 |
 
 Windows 原生原有失败来自测试本身使用 POSIX 语义（外部 `echo`、`/bin/echo`、`sleep`、
 `/tmp`、POSIX 进程组、SIGKILL 等）。P0 适配后 Windows 原生全量为
@@ -270,6 +270,56 @@ probe failed: exit 255: [E][...] preparePolicy():213 Could not compile policy:
 第三轮测试：沙箱三件套 `Ran 101 tests ... OK (skipped=2)`；`verify.sh`
 `Ran 2484 tests`，10 道门禁全绿；`TURING_NSJAIL_SECCOMP_E2E=1` 的真实 WSL2
 用例 `Ran 1 test ... OK`。
+
+## P1：可选严格 seccomp allowlist
+
+默认 `NSJAIL_SECCOMP_POLICY` 保持不变；新增 `NSJAIL_STRICT_SECCOMP_POLICY`，
+通过 `NsjailBackend(seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY)` 显式选择。
+策略用 `DEFAULT ERRNO(1)`，只放行 41 个实测 syscall，并对 namespace 创建做参数过滤：
+
+```text
+DEFAULT ERRNO(1)
+ERRNO(38) { clone3 }
+ERRNO(1) { clone { (clone_flags & 0x7e020080) != 0 },
+           unshare { (unshare_flags & 0x7e020080) != 0 }, setns }
+ALLOW { access, arch_prctl, brk, clone, close, dup, execve, exit, exit_group,
+        fadvise64, fcntl, futex, getcwd, getdents64, getegid, geteuid, getgid,
+        getrandom, getuid, ioctl, lseek, mmap, mprotect, munmap, newfstatat,
+        openat, pread64, prctl, prlimit64, read, readlink, rseq, rt_sigaction,
+        set_robust_list, set_tid_address, sigaltstack, statfs, statx, sysinfo,
+        unshare, write }
+```
+
+WSL2 实测（glibc 2.35 / Python 3.10.12 / git 2.34.1）：
+
+| 项 | exit | 结果 |
+|---|---|---|
+| echo ok / ls -1 /usr/bin / cat /usr/lib/os-release | 0 | stdout 正确，stderr 空 |
+| python3 -c "print(1)" / grep --version / git --version | 0 | stdout 正确，stderr 空 |
+| seccomp query | 0 | `2 1\n-1 1\n-1 1\n`（Seccomp=2、NoNewPrivs=1、ptrace/unshare EPERM） |
+| clone(CLONE_NEWUSER) | 1 | 子进程返回 `-1 errno=1 EPERM`（用 C 夹具实测） |
+| clone(0) | 0 | 成功创建子进程 |
+| clone3(CLONE_NEWUSER) | 1 | 返回 `-1 errno=38 ENOSYS`（无差别拒绝 clone3） |
+| pthread_create | 0 | clone3 ENOSYS 后回退 clone(2)，`rc=0 joined=1` |
+| unshare(CLONE_NEWUSER) | 1 | 返回 `-1 errno=1 EPERM` |
+
+`available()` 探针使用同一策略；严格策略被 Kafel 拒绝时返回 false 并保留
+`Could not compile policy` 首行。
+
+限制：当前严格 profile 是 WSL2/glibc 2.35/上述工具版本下的受测集合，只覆盖
+这些简单非交互调用；复杂 git 子命令、不同 libc 或额外挂载需要重测/扩展。Kafel
+无法解引用 clone3 的 `struct clone_args *`，所以采用 clone3 全拒 + glibc 回退
+clone(2) 的取舍；依赖 clone3 独有特性的程序会失败。`clone`/`unshare` 的
+namespace flags 参数过滤已实测，`setns` 全拒。
+
+默认的 `DEFAULT ALLOW` 策略还存在 x32 ABI 旁路：x32 `clone`/`clone3`/`unshare`
+使用 `0x40000000 | nr` 编号，可能绕过只按原生 syscall 名写的拒绝规则（agent09
+实测 x32 `CLONE_NEWUSER` 可成功）。严格 allowlist 用 `DEFAULT ERRNO(1)`，未列出的
+x32 syscall 默认被拒，不受该旁路影响；默认策略按“行为不变”要求未改，x32 补丁
+需要单独立项。
+
+测试：沙箱 103 例（65+33+5，3 个 E2E 默认跳过）；全量 2486；WSL2 `verify.sh`
+10 道门禁全绿。
 
 ## 本次代码修复
 
