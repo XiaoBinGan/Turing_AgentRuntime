@@ -31,6 +31,11 @@ from contracts import SandboxPolicy  # noqa: E402
 from plane.sandbox_backends import (  # noqa: E402
     DEFAULT_DOCKER_IMAGE,
     DEFAULT_PREFER,
+    DOCKER_ORPHAN_MAX_AGE_S,
+    DOCKER_SANDBOX_CREATED_LABEL,
+    DOCKER_SANDBOX_LABEL,
+    DOCKER_SANDBOX_LABEL_KEY,
+    DOCKER_SANDBOX_RUN_ID_LABEL,
     NSJAIL_SECCOMP_POLICY,
     NSJAIL_STRICT_SECCOMP_POLICY,
     SHELL_META,
@@ -511,6 +516,123 @@ class TestDockerBackend(unittest.TestCase):
             capture_output=True, text=True, timeout=10)
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertEqual(check.stdout.strip(), "", f"超时后留下孤儿容器 {name}")
+
+    def test_11j_docker_run_adds_gc_labels(self) -> None:
+        """每次 run 的容器带 sandbox label、run_id 与 created_at。"""
+        fake = _FakeExec()
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box._execute = fake                                  # noqa: SLF001
+
+        box.run(["echo", "hi"])
+        host = fake.calls[0]
+        labels = [host[i + 1] for i, tok in enumerate(host[:-1]) if tok == "--label"]
+        label_map = dict(item.split("=", 1) for item in labels)
+        self.assertEqual(label_map.get(DOCKER_SANDBOX_LABEL_KEY), "1")
+        self.assertEqual(label_map.get(DOCKER_SANDBOX_RUN_ID_LABEL),
+                         box.last_run_id)
+        self.assertIn(DOCKER_SANDBOX_CREATED_LABEL, label_map)
+        self.assertGreater(int(label_map[DOCKER_SANDBOX_CREATED_LABEL]), 0)
+        name = host[host.index("--name") + 1]
+        self.assertTrue(name.endswith(box.last_run_id))
+
+    def test_11k_prune_orphans_only_removes_old_exited(self) -> None:
+        """GC 只删带 label 的已退出且超龄容器；运行中/太新/缺时间戳都跳过。"""
+        now = int(time.time())
+        lines = [
+            f"cid-old|Exited (0) 2 hours ago|{DOCKER_SANDBOX_LABEL},"
+            f"{DOCKER_SANDBOX_CREATED_LABEL}={now - 7200}",
+            f"cid-run|Up 2 hours|{DOCKER_SANDBOX_LABEL},"
+            f"{DOCKER_SANDBOX_CREATED_LABEL}={now - 7200}",
+            f"cid-young|Exited (0) 1 second ago|{DOCKER_SANDBOX_LABEL},"
+            f"{DOCKER_SANDBOX_CREATED_LABEL}={now - 10}",
+            f"cid-noage|Exited (1) 3 hours ago|{DOCKER_SANDBOX_LABEL}",
+            "cid-unlabeled|Exited (0) 3 hours ago|foo=bar",
+        ]
+        calls: list[list[str]] = []
+
+        def _exec(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[:2] == ["docker", "ps"]:
+                return {"exit_code": 0, "stdout": "\n".join(lines),
+                        "stderr": ""}
+            if argv[:2] == ["docker", "rm"]:
+                return {"exit_code": 0, "stdout": "", "stderr": ""}
+            raise AssertionError(f"unexpected docker command: {argv!r}")
+
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box._execute = _exec                                  # noqa: SLF001
+        res = box.prune_orphans(older_than_s=3600)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual([r["id"] for r in res["candidates"]], ["cid-old"])
+        self.assertEqual(res["removed"], ["cid-old"])
+        reasons = {r["id"]: r["reason"] for r in res["skipped"]}
+        self.assertEqual(reasons["cid-run"], "running")
+        self.assertEqual(reasons["cid-young"], "too young")
+        self.assertEqual(reasons["cid-noage"], "missing/invalid created_at")
+        self.assertEqual(calls[0][:3], ["docker", "ps", "-a"])
+        self.assertEqual(calls[1], ["docker", "rm", "cid-old"])
+        self.assertNotIn("-f", calls[1], "GC 不得用 rm -f 碰运行中的容器")
+        self.assertEqual(DOCKER_ORPHAN_MAX_AGE_S, 3600)
+
+        calls.clear()
+        dry = box.prune_orphans(older_than_s=3600, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual([r["id"] for r in dry["candidates"]], ["cid-old"])
+        self.assertEqual(len(calls), 1, "dry-run 不应执行 rm")
+        self.assertEqual(calls[0][:2], ["docker", "ps"])
+
+    def test_11l_prune_orphans_reports_daemon_failure(self) -> None:
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box._execute = lambda argv, **kwargs: {          # noqa: SLF001
+            "exit_code": 1, "stdout": "",
+            "stderr": "Cannot connect to the Docker daemon"}
+        res = box.prune_orphans()
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["errors"])
+        self.assertIn("Cannot connect", " ".join(res["errors"]))
+
+    @unittest.skipUnless(os.environ.get("TURING_DOCKER_GC_E2E") == "1",
+                         "设置 TURING_DOCKER_GC_E2E=1 才跑真实 Docker GC 用例")
+    def test_11m_real_docker_orphan_gc_keeps_running(self) -> None:
+        """真实 Docker：旧 exited 标签订容器被删，带同一标签的 running 容器保留。"""
+        box = DockerBackend(policy=SandboxPolicy())
+        if not box.available():
+            self.skipTest(f"Docker 不可用：{box.reason}")
+        token = os.urandom(4).hex()
+        exited_name = f"turing-gc-exit-{token}"
+        running_name = f"turing-gc-run-{token}"
+        now = int(time.time())
+        base_labels = [
+            "--label", DOCKER_SANDBOX_LABEL,
+            "--label", f"{DOCKER_SANDBOX_CREATED_LABEL}={now - 7200}",
+        ]
+        try:
+            made = subprocess.run(
+                ["docker", "run", "--name", exited_name, *base_labels,
+                 box.image, "python3", "-c", "pass"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            up = subprocess.run(
+                ["docker", "run", "-d", "--name", running_name, *base_labels,
+                 box.image, "python3", "-c", "__import__('time').sleep(60)"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(up.returncode, 0, up.stderr)
+
+            res = box.prune_orphans(older_than_s=0)
+            self.assertTrue(res["ok"], res)
+            gone = subprocess.run(
+                ["docker", "inspect", exited_name],
+                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(gone.returncode, 0, "旧 exited 容器仍在")
+            alive = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", running_name],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(alive.returncode, 0, alive.stderr)
+            self.assertEqual(alive.stdout.strip(), "true")
+        finally:
+            subprocess.run(
+                ["docker", "rm", "-f", exited_name, running_name],
+                capture_output=True, text=True, timeout=30)
 
 
 # ══════════════════════════════════════════════════════════════

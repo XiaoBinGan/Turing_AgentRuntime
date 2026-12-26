@@ -89,7 +89,7 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 
 | 项 | 要求 | 说明 |
 |---|---|---|
-| Python | **3.14**（实测 3.14.3） | 本仓只在 3.14 上跑过 2486 用例。3.10~3.13 大概率可用（没有 3.14 独有语法），但**没有实测证据**，别把"应该能跑"当"能跑" |
+| Python | **3.14**（实测 3.14.3） | 本仓只在 3.14 上跑过 2490 用例。3.10~3.13 大概率可用（没有 3.14 独有语法），但**没有实测证据**，别把"应该能跑"当"能跑" |
 | 操作系统 | macOS / Linux | `plane/sandbox_tool.py` 在 macOS 上内核拒绝 `RLIMIT_AS`，内存上限实际不生效（`enforceable_rlimits()` 可探测） |
 | 端口 | 默认 8000 | 只监听 `127.0.0.1`；容器/跨机访问必须设 `AGENT_RUNTIME_HOST=0.0.0.0` |
 
@@ -1458,7 +1458,7 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 | 指标 flush 只在关停时渲染一次 | 没有 pushgateway/OTLP 导出，持久化靠 Prometheus 抓取 | 抓取间隔要短于进程寿命 |
 | Summary 压缩不省 token | 它买的是"早期决议不丢" | 想省钱压 `max_summary_chars` |
 | `resources` 的 cache stampede 未修 | 并发首次读同一 uri 会重复调 reader | 加 singleflight 属改语义，先不动 |
-| Docker 超时清理依赖 daemon 可达 | 正常路径已用 `--cidfile` + 唯一 `--name` + `docker kill` / `docker rm -f`；daemon 本身故障时清理命令会失败，容器仍可能残留 | 失败记录在 `last_cleanup`；先恢复 daemon 再清理。超时不再只杀宿主 CLI（Windows Docker Desktop 实测无孤儿） |
+| Docker 超时清理依赖 daemon 可达 | 正常路径已用 `--cidfile` + 唯一 `--name` + `docker kill` / `docker rm -f`；daemon 本身故障时清理命令会失败，容器仍可能残留 | 失败记录在 `last_cleanup`；先恢复 daemon，再用 `DockerBackend.prune_orphans(dry_run=True)` 预演后调用 `prune_orphans()` 清理带 `turing.sandbox=1` 标签的已退出/超龄容器（不碰运行中）。超时不再只杀宿主 CLI（Windows Docker Desktop 实测无孤儿） |
 | nsjail 默认 seccomp 是「最小拒绝」策略 | 默认放行其余 syscall，只显式阻断 32 个高危 syscall；内置可选 `NSJAIL_STRICT_SECCOMP_POLICY` 是 allowlist，但只覆盖 echo/ls/cat/python3/grep/git 的简单非交互调用，复杂命令/环境变体需扩展 | 默认策略保持不变；严格模式显式传 `NsjailBackend(seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY)`，并用真实 nsjail 六命令矩阵验证；策略被 Kafel 拒绝时 `available()` 会 false |
 | tools 固定开销 240 tok 的标定样本有限 | 换模型/网关偏差可能到 5 倍 | 换模型必须重新标定 |
 | `runtime` 族不在 RBAC 家族表里 | 入口准入（`runtime:run`）与能力授权分层 | 明确知道即可 |
@@ -1472,6 +1472,27 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 
 ---
 
+### 8.4 Docker 孤儿容器 GC（runbook）
+
+daemon 长时间不可达时，超时路径的 `docker kill` / `docker rm` 也会失败，可能留下容器。
+每个 `DockerBackend.run()` 容器都带 `turing.sandbox=1`、`turing.sandbox.run_id`、
+`turing.sandbox.created_at` 标签。恢复 daemon 后（或服务启动前）用手动 GC：
+
+```python
+from plane.sandbox_backends import DockerBackend
+
+box = DockerBackend()
+print(box.prune_orphans(dry_run=True))  # 先看 candidates/skipped/errors
+res = box.prune_orphans()               # 默认只清理超过 3600s 的已退出/已创建容器
+print(res)
+```
+
+安全约束：查询按 `label=turing.sandbox=1` 限定；只处理状态为 `Exited` / `Dead` /
+`Created` 且 `created_at` 超过阈值的容器；执行 `docker rm <id>`（不带 `-f`），
+运行中、太新、缺时间戳的容器全部跳过；daemon 不可达或单条 rm 失败只记录在返回
+dict，不抛异常、不覆盖 `SandboxTimeout`。该 GC 不强绑到每次 `run()`，由启动前或
+运维手动触发。
+
 ## 附：相关文档
 
 | 文档 | 看什么 |
@@ -1480,5 +1501,5 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 | [`STATUS.md`](STATUS.md) | 全景图、七道门禁现状、模块与用例分布 |
 | [`TOOLS.md`](TOOLS.md) | 工具注册（YAML / MCP）与 `side_effect`/`risk_tier` 选择 |
 | [`../ARCH-CHECKLIST.md`](../ARCH-CHECKLIST.md) | 架构文档逐项落地清单（每项标了模块与测试文件） |
-| [`../verify.sh`](../verify.sh) | 10 道门禁（语法 · 2486 用例 · 契约 · 文档事实 · 配置默认 · 开放项 · 环境变量文档 · 文档新鲜度 · 11 场景 · HTTP），另有可选的集群与 langfuse 两块 |
+| [`../verify.sh`](../verify.sh) | 10 道门禁（语法 · 2490 用例 · 契约 · 文档事实 · 配置默认 · 开放项 · 环境变量文档 · 文档新鲜度 · 11 场景 · HTTP），另有可选的集群与 langfuse 两块 |
 | [`../scripts/smoke.sh`](../scripts/smoke.sh) | 部署后一键冒烟（9 项检查） |

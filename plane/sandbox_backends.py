@@ -149,6 +149,14 @@ DOCKER_CLEANUP_TIMEOUT_MS = 5000
 #: 等 Docker CLI 把容器 ID 写进 --cidfile 的上限（超时瞬间可能还没落盘）
 DOCKER_CIDFILE_WAIT_S = 1.0
 
+#: 容器 GC：只清理带 label 的已退出/已创建且超龄容器，不碰运行中的容器。
+DOCKER_SANDBOX_LABEL_KEY = "turing.sandbox"
+DOCKER_SANDBOX_LABEL = f"{DOCKER_SANDBOX_LABEL_KEY}=1"
+DOCKER_SANDBOX_RUN_ID_LABEL = "turing.sandbox.run_id"
+DOCKER_SANDBOX_CREATED_LABEL = "turing.sandbox.created_at"
+DOCKER_ORPHAN_MAX_AGE_S = 3600
+DOCKER_GC_TIMEOUT_MS = 5000
+
 #: nsjail.available() 的最小真实探针：3s 授权/命名空间探测
 NSJAIL_PROBE_TIMEOUT_MS = 3000
 NSJAIL_PROBE_TIME_LIMIT_S = 3
@@ -595,6 +603,11 @@ class DockerBackend(_BaseBackend):
       2. `docker info` 退出码 0 —— daemon 活着。
     只查 ① 是经典事故：CLI 装了、daemon 没起，`docker run` 全报错，
     而 `available()` 一直说「可用」。
+
+    `run()` 给每个容器打 `turing.sandbox=1`、`turing.sandbox.run_id`、
+    `turing.sandbox.created_at` 标签；daemon 长时间不可达时，可先恢复 daemon，
+    再调用 `prune_orphans(dry_run=True)` 预演，随后 `prune_orphans()` 清理
+    带标签且已退出/已创建、超龄的容器。运行中的容器永远不会被 GC 触碰。
     """
 
     name = "docker"
@@ -619,6 +632,8 @@ class DockerBackend(_BaseBackend):
         #: 最近一次超时清理的尝试记录（命令/退出码/错误），便于审计——清理是
         #: best-effort，不能把原始 SandboxTimeout 盖掉，但也不能无声无息。
         self.last_cleanup: list[dict] = []
+        #: 最近一次 run 的 run id（同时写入容器 label 与 --name 后缀）
+        self.last_run_id: str = ""
 
     # ── 可用性 ────────────────────────────────────────────────
     def available(self) -> bool:
@@ -682,11 +697,14 @@ class DockerBackend(_BaseBackend):
     def build_argv(self, argv: Sequence[str], *, cwd: str | None = None,
                    env: dict | None = None,
                    cidfile: str | None = None,
-                   container_name: str | None = None) -> list[str]:
+                   container_name: str | None = None,
+                   run_id: str | None = None,
+                   created_at: int | None = None) -> list[str]:
         """`docker run --rm --network=none -v CWD:/work -w /work --memory=.. --cpus=1 IMG argv...`
 
         `cidfile` / `container_name` 只在 `run()` 的超时兜底路径使用；直接调用
-        `build_argv()` 保持原有 argv 形状，便于审计与既有测试。
+        `build_argv()` 保持原有 argv 不含标签的形状，便于审计与既有测试。
+        `run_id` / `created_at` 由 `run()` 传入时写入 GC 标签。
         """
         workdir = os.path.abspath(cwd) if cwd else os.path.abspath(os.getcwd())
         net = "bridge" if getattr(self.policy, "allow_network", False) else "none"
@@ -695,6 +713,15 @@ class DockerBackend(_BaseBackend):
             cmd.extend(["--cidfile", str(cidfile)])
         if container_name:
             cmd.extend(["--name", str(container_name)])
+        if run_id:
+            cmd.extend([
+                "--label", DOCKER_SANDBOX_LABEL,
+                "--label", f"{DOCKER_SANDBOX_RUN_ID_LABEL}={run_id}",
+            ])
+        if created_at is not None:
+            cmd.extend([
+                "--label", f"{DOCKER_SANDBOX_CREATED_LABEL}={int(created_at)}",
+            ])
         cmd.extend([
             f"--network={net}",
             f"--memory={int(self.policy.max_memory_mb)}m",
@@ -755,6 +782,112 @@ class DockerBackend(_BaseBackend):
                 record["error"] = str(exc)
             self.last_cleanup.append(record)
 
+    @staticmethod
+    def _labels_dict(raw: str) -> dict[str, str]:
+        """解析 `docker ps --format {{.Labels}}` 的 `k=v,k=v` 字符串。"""
+        labels: dict[str, str] = {}
+        for item in str(raw or "").split(","):
+            if "=" in item:
+                key, value = item.split("=", 1)
+                labels[key] = value
+        return labels
+
+    def prune_orphans(self, *, older_than_s: float = DOCKER_ORPHAN_MAX_AGE_S,
+                      dry_run: bool = False) -> dict:
+        """清理带 `turing.sandbox=1` label、已退出/已创建且超龄的容器。
+
+        只读查询 `docker ps -a`，只对 *非运行中* 且 `created_at` 超过阈值的
+        容器执行 `docker rm <id>`（不带 `-f`，因此运行中的容器不会被误杀）。
+        守护进程不可达/查询失败/单条 rm 失败都记录在返回 dict 中，不抛异常。
+        """
+        result: dict[str, Any] = {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "older_than_s": max(0.0, float(older_than_s)),
+            "candidates": [],
+            "removed": [],
+            "skipped": [],
+            "errors": [],
+        }
+        ps_cmd = [
+            "docker", "ps", "-a",
+            "--filter", f"label={DOCKER_SANDBOX_LABEL}",
+            "--format", "{{.ID}}|{{.Status}}|{{.Labels}}",
+        ]
+        try:
+            raw = self._execute(ps_cmd, timeout_ms=DOCKER_GC_TIMEOUT_MS,
+                                env=dict(BASE_ENV))
+        except (SandboxTimeout, SandboxUnavailable, OSError) as exc:
+            result["errors"].append(f"docker ps failed: {exc}")
+            return result
+        code = int(raw.get("exit_code", -1))
+        if code != 0:
+            err = str(raw.get("stderr") or "").strip()
+            result["errors"].append(
+                f"docker ps failed: exit {code}" + (f": {err}" if err else ""))
+            return result
+
+        now = time.time()
+        for line in str(raw.get("stdout") or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split("|", 2)
+            if len(parts) != 3:
+                result["errors"].append(f"unparseable docker ps line: {line[:160]}")
+                continue
+            cid, status, labels_raw = parts
+            labels = self._labels_dict(labels_raw)
+            if labels.get(DOCKER_SANDBOX_LABEL_KEY) != "1":
+                # 过滤器已限定；这里再防御一次，避免误删未带标签的容器。
+                continue
+            if status.startswith(("Up", "Paused", "Restarting")):
+                result["skipped"].append(
+                    {"id": cid, "status": status, "reason": "running"})
+                continue
+            if not status.startswith(("Exited", "Dead", "Created")):
+                result["skipped"].append(
+                    {"id": cid, "status": status, "reason": "not exited/created"})
+                continue
+            created_raw = labels.get(DOCKER_SANDBOX_CREATED_LABEL)
+            try:
+                created_at = float(created_raw) if created_raw is not None else None
+            except (TypeError, ValueError):
+                created_at = None
+            if created_at is None:
+                result["skipped"].append(
+                    {"id": cid, "status": status,
+                     "reason": "missing/invalid created_at"})
+                continue
+            age = max(0.0, now - created_at)
+            record = {"id": cid, "status": status,
+                      "created_at": created_at, "age_s": round(age, 1)}
+            if age < result["older_than_s"]:
+                result["skipped"].append({**record, "reason": "too young"})
+                continue
+            result["candidates"].append(record)
+
+        if not dry_run:
+            for record in result["candidates"]:
+                cid = record["id"]
+                try:
+                    raw = self._execute(
+                        ["docker", "rm", cid], timeout_ms=DOCKER_GC_TIMEOUT_MS,
+                        env=dict(BASE_ENV))
+                except (SandboxTimeout, SandboxUnavailable, OSError) as exc:
+                    result["errors"].append(f"docker rm {cid} failed: {exc}")
+                    continue
+                rm_code = int(raw.get("exit_code", -1))
+                if rm_code == 0:
+                    result["removed"].append(cid)
+                else:
+                    err = str(raw.get("stderr") or "").strip()
+                    result["errors"].append(
+                        f"docker rm {cid} failed: exit {rm_code}"
+                        + (f": {err}" if err else ""))
+        result["ok"] = not result["errors"]
+        return result
+
     def run(self, argv: Sequence[str], *, cwd: str | None = None,
             timeout_ms: int | None = None,
             env: dict | None = None) -> dict:
@@ -764,10 +897,15 @@ class DockerBackend(_BaseBackend):
         tmpdir = tempfile.mkdtemp(prefix="turing-docker-")
         try:
             cidfile = os.path.join(tmpdir, "container.cid")
-            container_name = f"turing-sbx-{uuid.uuid4().hex[:12]}"
-            host_argv = self.build_argv(inner, cwd=cwd, env=env, cidfile=cidfile,
-                                        container_name=container_name)
+            run_id = uuid.uuid4().hex[:12]
+            container_name = f"turing-sbx-{run_id}"
+            created_at = int(time.time())
+            host_argv = self.build_argv(
+                inner, cwd=cwd, env=env, cidfile=cidfile,
+                container_name=container_name, run_id=run_id,
+                created_at=created_at)
             self.last_host_argv = list(host_argv)
+            self.last_run_id = run_id
             self.last_cleanup = []
 
             started = now_ms()

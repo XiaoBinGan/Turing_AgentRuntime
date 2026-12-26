@@ -7,7 +7,7 @@
 
 **当前状态：0 个 🔴，0 个 ⚠️。**
 
-最后更新：全部完成（2486 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
+最后更新：全部完成（2490 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
 
 **生产化加固（第二轮）**：并发安全 · SQLite 持久化 · 真实语义召回 · 隔离后端 SPI —— 见文末「生产化加固」。
 
@@ -195,14 +195,14 @@
 | 并发安全（gateway / resources / blackboard 加锁） | ✅ | 同上 | `test_concurrency.py` 17 例（含 4 条负向对照） |
 | 真实持久化（WAL + 事务 + 按租户查询） | ✅ | `core/sqlite_store.py` | `test_sqlite_store.py` 70 例 |
 | 真实语义召回（Embedding SPI + 降级记账） | ✅ | `adapters/embeddings.py` `plane/semantic.py` | `test_embeddings.py` 55 例；真实网关 hit@1 1/5→4/5 |
-| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 65 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 103 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp/strict allowlist 真跑 |
+| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 69 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 107 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp/strict allowlist 真跑 + Docker 孤儿 GC 真跑 |
 | 多模型 token 标定 | ✅ | `builder.TokenProfile.tool_overhead_fixed` | 4 模型实测：中文高估 1.44~1.57x、tools 开销 51~274 |
 
 ## 完工判据
 
 `./verify.sh` 全绿 **且** 本清单不再有 🔴 / ⚠️ **且** README 与两份架构文档同步。
 
-当前：**2486 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
+当前：**2490 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
 
 
 ---
@@ -1021,4 +1021,22 @@ glibc/工具版本敏感，复杂命令需扩展策略。默认 `DEFAULT ALLOW` 
 默认拒绝不受影响；默认策略按行为不变要求未改。
 
 测试：沙箱 103 例（65+33+5，3 个 E2E 默认跳过）；全量 2486；WSL2 `verify.sh`
+10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。
+
+---
+
+## 第三十二轮：Docker 孤儿容器 GC（+4 用例）
+
+`DockerBackend.run()` 现在给每个容器打 `turing.sandbox=1`、
+`turing.sandbox.run_id=<id>`、`turing.sandbox.created_at=<epoch>` 标签，
+`--name` 与 run_id 使用同一随机后缀。新增
+`DockerBackend.prune_orphans(older_than_s=3600, dry_run=False)`：查询带标签容器，
+只对状态为 Exited/Dead/Created 且超过阈值的执行 `docker rm <id>`（不带 `-f`），
+运行中/太新/缺 created_at 的跳过；daemon 或单条 rm 失败记录在返回 dict，不抛异常。
+默认阈值 3600s；`dry_run=True` 只列 candidates。
+
+WSL2 与 Windows Docker Desktop 的真实 E2E 均通过：旧 exited 标签订容器被删，
+带同一标签的 running 容器保留；mock 覆盖过滤、dry-run 与 daemon 失败。
+
+测试：沙箱 107 例（69+33+5，4 个 E2E 默认跳过）；全量 2490；WSL2 `verify.sh`
 10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。
