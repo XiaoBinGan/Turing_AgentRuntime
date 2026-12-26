@@ -33,9 +33,9 @@
 | 环境 | 沙箱三件套 | 全量 / verify.sh |
 |---|---|---|
 | WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
-| WSL2 Ubuntu（P1 后） | `Ran 103 tests ... OK (skipped=3)` | `verify.sh`：`Ran 2486 tests`，10 道门禁全绿 |
+| WSL2 Ubuntu（P2-B 后） | `Ran 107 tests ... OK (skipped=4)` | `verify.sh`：`Ran 2490 tests`，10 道门禁全绿 |
 | Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
-| Windows 原生（P0 + P1 后） | `Ran 103 tests`：0 failures / 0 errors / 27 skipped | `Ran 2486 tests`：0 failures / 0 errors / 42 skipped；`check_readme_facts` 9/9 通过 |
+| Windows 原生（P0 + P1 + P2-B 后） | `Ran 107 tests`：0 failures / 0 errors / 28 skipped | `Ran 2490 tests`：0 failures / 0 errors / 43 skipped；`check_readme_facts` 9/9 通过 |
 
 Windows 原生原有失败来自测试本身使用 POSIX 语义（外部 `echo`、`/bin/echo`、`sleep`、
 `/tmp`、POSIX 进程组、SIGKILL 等）。P0 适配后 Windows 原生全量为
@@ -320,6 +320,24 @@ x32 syscall 默认被拒，不受该旁路影响；默认策略按“行为不�
 
 测试：沙箱 103 例（65+33+5，3 个 E2E 默认跳过）；全量 2486；WSL2 `verify.sh`
 10 道门禁全绿。
+
+## P2-B：Docker 孤儿容器 GC
+
+`DockerBackend.run()` 给容器打 `turing.sandbox=1`、`turing.sandbox.run_id=<id>`、
+`turing.sandbox.created_at=<epoch>` 标签，`--name` 与 run_id 同随机后缀。
+新增 `prune_orphans(older_than_s=3600, dry_run=False)`：
+
+- `docker ps -a --filter label=turing.sandbox=1` 查询，按 `.Labels` 解析创建时间；
+- 只处理 `Exited`/`Dead`/`Created` 且超龄的容器；运行中、太新、缺时间戳的跳过；
+- 执行 `docker rm <id>`（不带 `-f`），运行中的容器不会被误杀；
+- daemon 不可达或单条 rm 失败记录在返回 dict，不抛异常、不覆盖原始超时；
+- `dry_run=True` 只返回 candidates/skipped/errors；GC 由启动前或运维手动触发，不绑到每次 run。
+
+真实 Docker E2E 在 Windows 与 WSL2 均通过：旧 `Exited` 带标签订容器被删除，
+带同一标签的 `running` 容器保留。`TURING_DOCKER_GC_E2E=1` 用例两环境均 OK。
+
+测试：沙箱 107 例（69+33+5，4 个 E2E 默认跳过）；全量 2490；WSL2 `verify.sh`
+10 道门禁全绿。性能数据另见 `SANDBOX_PERF.md`。
 
 ## 本次代码修复
 
