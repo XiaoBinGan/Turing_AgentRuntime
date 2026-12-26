@@ -32,7 +32,7 @@ class ScriptedToolFixture(unittest.TestCase):
     ENV = {"AGENT_RUNTIME_AUTH": "off", "AGENT_RUNTIME_SANDBOX_TOOL": "1",
            "AGENT_RUNTIME_SANDBOX_TIER": "2",
            "AGENT_RUNTIME_SCRIPTED_TOOL": "sandbox_run",
-           "AGENT_RUNTIME_SCRIPTED_TOOL_ARGS": '{"argv": ["echo", "soak"]}'}
+           "AGENT_RUNTIME_SCRIPTED_TOOL_ARGS": '{"argv": ["git", "--version"]}'}
 
     def _client(self, env=None):
         return TestClient(serve.create_app())

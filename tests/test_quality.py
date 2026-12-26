@@ -149,6 +149,9 @@ class TestTracer(unittest.TestCase):
         t = Tracer()
         with self.assertRaises(RuntimeError):
             with t.span("boom"):
+                # Windows time.time() 分辨率可能让 0ms 的 span 计时为 0.0；
+                # 给正耗时断言一个跨平台的最小观察窗口，不改变语义。
+                time.sleep(0.002)
                 raise RuntimeError("业务炸了")
 
         # 异常后结构仍完整：span 已闭环，栈已清空

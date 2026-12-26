@@ -481,6 +481,8 @@ class TestAtomicity(StoreCase):
         # delete 顺手收敛：孤儿临时文件被清掉
         self.assertFalse(orphan.exists())
 
+    @unittest.skipUnless(os.name == "posix",
+                         "真 SIGKILL 断电模拟依赖 POSIX 信号语义")
     def test_28_real_sigkill_never_leaves_partial_json(self):
         """真·断电：子进程在 save 循环里被 SIGKILL，不跑任何清理代码。
 
@@ -871,6 +873,8 @@ class TestFileStoreWritability(unittest.TestCase):
     磁盘/权限问题属于部署错误，必须在启动时暴露。
     """
 
+    @unittest.skipUnless(os.name == "posix",
+                         "chmod 0o500 的只读目录断言在 Windows 上无意义")
     def test_read_only_root_rejected(self):
         import os
         import tempfile

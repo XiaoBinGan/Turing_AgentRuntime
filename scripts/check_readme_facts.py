@@ -62,7 +62,7 @@ def _count_scenarios() -> tuple[int, int]:
 
 def _core_requirements_empty() -> bool:
     path = ROOT / "requirements-core.txt"
-    lines = [ln.strip() for ln in path.read_text().splitlines()]
+    lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines()]
     return all(not ln or ln.startswith("#") for ln in lines)
 
 

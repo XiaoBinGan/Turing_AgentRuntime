@@ -145,6 +145,8 @@ class _StubBackend:
 # ══════════════════════════════════════════════════════════════
 # 1-7：SubprocessBackend
 # ══════════════════════════════════════════════════════════════
+@unittest.skipUnless(os.name == "posix",
+                     "SubprocessBackend 用例依赖 POSIX 外部命令/进程组/rlimit")
 class TestSubprocessBackend(unittest.TestCase):
     def test_01_runs_echo(self) -> None:
         """真实子进程执行 echo：exit_code 0、stdout 正确、结果字段齐全。"""
@@ -597,6 +599,8 @@ class TestNsjailBackend(unittest.TestCase):
         self.assertTrue(box.available())
         self.assertEqual(box.reason, "probe says yes")
 
+    @unittest.skipUnless(os.name == "posix",
+                         "nsjail 最小挂载集合在 Windows 上不存在")
     def test_13_run_argv_has_kernel_flags(self) -> None:
         """run 的 argv 含 --time_limit 与 --disable_proc，命令在 `--` 之后。"""
         fake = _FakeExec(stdout="jailed\n")
@@ -901,6 +905,8 @@ class TestRequireBackend(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, SandboxStrengthUnmet)
         self.assertIn("null", str(ctx.exception))
 
+    @unittest.skipUnless(os.name == "posix",
+                         "require_backend 用例使用 POSIX echo 命令")
     def test_19_process_required_passes(self) -> None:
         """require_backend="process" 且 subprocess 可用 → 正常执行。"""
         got = run_guarded(SubprocessBackend(policy=SandboxPolicy()), ["echo", "go"],

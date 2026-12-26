@@ -977,3 +977,26 @@ ptrace(PTRACE_TRACEME) -1 errno=1；unshare(CLONE_NEWUSER) -1 errno=1
 测试：沙箱三件套 101 例（63+33+5，2 个 E2E 默认跳过）；全量 2484；`verify.sh`
 10 道门禁全绿。限制：当前是「最小拒绝」策略，不是按命令裁剪的严格 allowlist；
 需要更严时通过 `seccomp_policy=` 传入自己的 Kafel 策略。
+
+---
+
+## 第三十轮：Windows 原生测试适配（+0 用例）
+
+main `ab58382` 的 Windows 原生全量原来是 22 failures / 85 errors / 6 skipped。
+本轮只改测试夹具与一个文档核对脚本，不改产品默认行为，把 Windows 原生做到
+**0 failures / 0 errors / 41 skipped**。
+
+- 临时 Python/YAML 写入统一 `encoding="utf-8"`（Windows 默认 GBK 导致
+  `UnicodeDecodeError`）。
+- SQLite 测试临时目录 `ignore_cleanup_errors=True`；跨实例 `saved_at` 排序用例
+  插入 20ms，避免 Windows 时间戳分辨率。
+- `test_store_env` 用 `Path(...)` 归一化路径比较。
+- POSIX-only 用例加 `skipUnless(os.name == "posix")`：SubprocessBackend 整类、
+  sandbox echo/进程组/rlimit、nsjail `/usr` 挂载 argv、MCP SIGKILL 生命周期、
+  SQLite SIGKILL、store 只读目录、optional-plane sandbox_run echo；POSIX 环境仍执行。
+- `test_release_090` 的 scripted sandbox 改用 `git --version`；`test_quality`
+  span 前 sleep 2ms；`scripts/check_readme_facts.py` 读 requirements-core 用 UTF-8。
+
+验收：Windows 全量 2484 例通过（41 skipped），沙箱 101 例通过（26 skipped），
+`check_readme_facts` 9/9；WSL2 `verify.sh` 仍 2484 例 / 10 道门禁全绿。
+`docs/index.html` 与 tag `v0.9.0` 保持原样。

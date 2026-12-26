@@ -35,14 +35,45 @@
 | WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
 | WSL2 Ubuntu（第三轮后） | `Ran 101 tests ... OK (skipped=2)` | `verify.sh`：`Ran 2484 tests`，10 道门禁全绿 |
 | Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
-| Windows 原生（第三轮后） | `Ran 101 tests`：11 failures / 10 errors / 3 skipped | `Ran 2484 tests`：22 failures / 86 errors / 6 skipped |
+| Windows 原生（P0 适配后） | `Ran 101 tests`：0 failures / 0 errors / 26 skipped | `Ran 2484 tests`：0 failures / 0 errors / 41 skipped；`check_readme_facts` 9/9 通过 |
 
-Windows 原生失败来自测试本身使用 POSIX 语义（`echo` 外部命令、`/bin/echo`、`sleep`、
-`/tmp`、POSIX 进程组等），不是本次 Docker 超时改动引入；Docker 后端自身的 18 个
-单测在 Windows 上为 17 OK + 1 skipped（真实 Docker 用例默认用环境变量开启）。
+Windows 原生原有失败来自测试本身使用 POSIX 语义（外部 `echo`、`/bin/echo`、`sleep`、
+`/tmp`、POSIX 进程组、SIGKILL 等）。P0 适配后 Windows 原生全量为
+`0 failures / 0 errors / 41 skipped`；跳过的是明确标注的 POSIX-only 用例
+（沙箱 26、MCP 生命周期 6，其余为 SIGKILL/只读目录/可选依赖等），
+POSIX 环境下仍照常执行。
 WSL 默认 `skipped=2` 是 `TURING_DOCKER_E2E=1` 与 `TURING_NSJAIL_SECCOMP_E2E=1`
 两个 opt-in 真跑用例；在 WSL2 均已实际执行通过（Docker 超时 1.820s；nsjail
 seccomp 0.084s）。
+
+## Windows 原生测试适配（P0）
+
+在 main `ab58382` 上复现 Windows 原生全量：`Ran 2484 tests`，22 failures / 85 errors / 6 skipped。
+分类后的处理：
+
+- **文件编码**：`test_ops_endpoints.py`、`test_optional_planes.py` 的临时
+  Python/YAML 用 `write_text(..., encoding="utf-8")`，避免 Windows 默认 GBK 让
+  UTF-8 加载器报 `UnicodeDecodeError`。
+- **SQLite teardown/排序**：`test_sqlite_store.py` 临时目录用
+  `TemporaryDirectory(ignore_cleanup_errors=True)`；跨实例按 `saved_at` 排序的
+  用例插入 20ms 间隔，避免 Windows 时间戳分辨率让两条记录同秒。
+- **路径比较**：`test_store_env.py` 用 `Path(...)` 归一化后再比较，兼顾 Windows
+  路径分隔符。
+- **POSIX-only 显式跳过**：`TestSubprocessBackend` 与依赖外部 `echo`/进程组/
+  rlimit 的沙箱用例、`TestNsjailBackend` 的 `/usr` 挂载 argv 断言、MCP transport
+  的 SIGKILL/生命周期用例、SQLite 的 SIGKILL 断电用例、store 的只读目录用例、
+  optional-plane 的 `sandbox_run` echo 用例。每个 skip 都带可读 reason；POSIX
+  环境下断言照常执行。
+- **跨平台夹具**：`test_release_090.py` 的 scripted sandbox 改用
+  `git --version`；`test_quality.py` 的 span 耗时断言前 sleep 2ms；Windows
+  上均为真实执行。
+- **脚本编码**：`scripts/check_readme_facts.py` 读 `requirements-core.txt` 改用
+  UTF-8，Windows 上 `check_readme_facts` 9/9 通过。
+
+验收结果：Windows 原生全量 `Ran 2484 tests ... OK (skipped=41)`；沙箱三件套
+`Ran 101 tests ... OK (skipped=26)`；`check_readme_facts` 9 项全通过；
+WSL2 `verify.sh` 仍为 2484 tests / 10 道门禁全绿。产品默认行为不变，
+`docs/index.html` 与 tag `v0.9.0` 保持原样。
 
 ## 可用性与 rlimits
 
