@@ -39,6 +39,7 @@ from plane.sandbox_backends import (  # noqa: E402
     NSJAIL_SECCOMP_POLICY,
     NSJAIL_STRICT_SECCOMP_POLICY,
     SHELL_META,
+    _nsjail_seccomp_policy,
     STRENGTH_RANK,
     BackendSelector,
     DockerBackend,
@@ -927,6 +928,50 @@ class TestNsjailBackend(unittest.TestCase):
         got = box.run(["python3", "-c", code])
         self.assertEqual(got["exit_code"], 0, got)
         self.assertEqual(got["stdout"].strip(), "2 1\n-1 1\n-1 1")
+
+    def test_13i_default_policy_adds_x32_rules_only_on_x86_64(self) -> None:
+        """默认 denylist 在 x86_64 上补 x32 对应编号；aarch64 不加 x32 规则。"""
+        x86 = _nsjail_seccomp_policy("x86_64")
+        arm = _nsjail_seccomp_policy("aarch64")
+        for number in ("0x400000a5", "0x40000110", "0x40000209"):
+            self.assertIn(f"SYSCALL[{number}]", x86)
+        self.assertIn("SYSCALL[0x40000038](xflags)", x86)
+        self.assertIn("SYSCALL[0x400001b3]", x86)
+        self.assertNotIn("SYSCALL[", arm)
+        self.assertIn("DEFAULT ALLOW", x86)
+        self.assertIn("ptrace", arm)
+        self.assertEqual(NSJAIL_SECCOMP_POLICY, _nsjail_seccomp_policy())
+
+    @unittest.skipUnless(os.environ.get("TURING_NSJAIL_X32_E2E") == "1",
+                         "设置 TURING_NSJAIL_X32_E2E=1 才跑真实 x32 ABI 用例")
+    def test_13j_real_nsjail_x32_e2e(self) -> None:
+        """WSL2 真跑：x32 getpid 可用；x32 unshare/ptrace 被默认策略拦住。"""
+        box = NsjailBackend(policy=SandboxPolicy(
+            allowed_commands=("python3",), timeout_ms=10000))
+        if not box.available():
+            self.skipTest(f"nsjail 不可用：{box.reason}")
+        code = ("exec('import ctypes, os\\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\\n"
+                "ctypes.set_errno(0)\\n"
+                "r = libc.syscall(0x40000027)\\n"
+                "print(\"getpid\", r, os.getpid(), ctypes.get_errno())\\n"
+                "ctypes.set_errno(0)\\n"
+                "r = libc.syscall(0x40000110, 0x10000000)\\n"
+                "print(\"unshare\", r, ctypes.get_errno())\\n"
+                "ctypes.set_errno(0)\\n"
+                "r = libc.syscall(0x40000209, 0, 0, 0, 0)\\n"
+                "print(\"ptrace\", r, ctypes.get_errno())')")
+        got = box.run(["python3", "-c", code])
+        self.assertEqual(got["exit_code"], 0, got)
+        lines = got["stdout"].strip().splitlines()
+        self.assertEqual(len(lines), 3, got["stdout"])
+        parts = lines[0].split()
+        if len(parts) >= 2 and parts[1] == "-1":
+            self.skipTest(f"kernel 未启用 x32 ABI：{lines[0]}")
+        self.assertEqual(parts[1], parts[2])
+        self.assertEqual(parts[3], "0")
+        self.assertEqual(lines[1].strip(), "unshare -1 1")
+        self.assertEqual(lines[2].strip(), "ptrace -1 1")
 
 
 # ══════════════════════════════════════════════════════════════
