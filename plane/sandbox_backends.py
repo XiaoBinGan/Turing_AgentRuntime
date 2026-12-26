@@ -71,6 +71,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import signal
 import subprocess
@@ -177,23 +178,51 @@ NSJAIL_SECCOMP_POLICY = (
     "DEFAULT ALLOW"
 )
 
-#: 可选的严格 allowlist profile：默认拒绝（EPERM），只放行 41 个实测 syscall。
-#: 覆盖 echo/ls/cat/python3/grep/git 的简单非交互调用（WSL2 / glibc 2.35 实测），
+#: 可选的严格 allowlist profile：默认拒绝（EPERM），只放行按架构实测的最小 syscall 集
+#:（x86_64: 41 个，aarch64: 44 个；GLIBC/syscall 表差异见函数注释与部署文档）。
+#: 覆盖 echo/ls/cat/python3/grep/git 的简单非交互调用（WSL2 / glibc 2.35 与
+#: Colima Ubuntu 24.04 / glibc 2.39 实测），
 #: 以及 PR_GET_SECCOMP/NoNewPrivs 探针。不是通用 shell 策略；复杂命令需要扩展。
 #: clone/unshare 的 namespace flags 用 Kafel 参数过滤阻断；clone3 统一 ENOSYS，
 #: 让 glibc 回退到 clone(2)（pthread_create 实测仍可用）。默认策略不启用本 profile。
-NSJAIL_STRICT_SECCOMP_POLICY = (
-    "DEFAULT ERRNO(1)\n"
-    "ERRNO(38) { clone3 }\n"
-    "ERRNO(1) { clone { (clone_flags & 0x7e020080) != 0 }, "
-    "unshare { (unshare_flags & 0x7e020080) != 0 }, setns }\n"
-    "ALLOW { access, arch_prctl, brk, clone, close, dup, execve, exit, exit_group, "
-    "fadvise64, fcntl, futex, getcwd, getdents64, getegid, geteuid, getgid, "
-    "getrandom, getuid, ioctl, lseek, mmap, mprotect, munmap, newfstatat, "
-    "openat, pread64, prctl, prlimit64, read, readlink, rseq, rt_sigaction, "
-    "set_robust_list, set_tid_address, sigaltstack, statfs, statx, sysinfo, "
-    "unshare, write }\n"
-)
+def _nsjail_strict_seccomp_policy(machine: str | None = None) -> str:
+    """严格 allowlist 的按架构版本。
+
+    Kafel 在 aarch64 的 syscall 表里没有 x86_64 的 `access` / `arch_prctl` /
+    `readlink`（对应 `faccessat` / `readlinkat`，而 `arch_prctl` 是 x86 专属）。
+    直接把 WSL2 的 x86_64 策略搬到 arm64 会在编译期失败：
+    `Undefined identifier 'access'`。按运行架构选择 syscall 名，语义保持一致：
+    默认拒绝、clone3 ENOSYS、namespace 创建参数过滤、41+ 个基础 syscall 放行。
+    """
+    arch = str(machine if machine is not None else platform.machine()).lower()
+    if arch in ("aarch64", "arm64"):
+        allow = (
+            "faccessat, faccessat2, brk, clone, close, dup, execve, exit, exit_group, "
+            "fadvise64, fcntl, newfstat, futex, getcwd, getdents64, getegid, geteuid, getgid, "
+            "getrandom, getuid, ioctl, lseek, mmap, mprotect, munmap, newfstatat, "
+            "openat, pread64, prctl, prlimit64, read, readlinkat, rseq, rt_sigaction, "
+            "rt_sigprocmask, set_robust_list, set_tid_address, sigaltstack, statfs, "
+            "statx, sysinfo, unshare, write, writev"
+        )
+    else:
+        allow = (
+            "access, arch_prctl, brk, clone, close, dup, execve, exit, exit_group, "
+            "fadvise64, fcntl, futex, getcwd, getdents64, getegid, geteuid, getgid, "
+            "getrandom, getuid, ioctl, lseek, mmap, mprotect, munmap, newfstatat, "
+            "openat, pread64, prctl, prlimit64, read, readlink, rseq, rt_sigaction, "
+            "set_robust_list, set_tid_address, sigaltstack, statfs, statx, sysinfo, "
+            "unshare, write"
+        )
+    return (
+        "DEFAULT ERRNO(1)\n"
+        "ERRNO(38) { clone3 }\n"
+        "ERRNO(1) { clone { (clone_flags & 0x7e020080) != 0 }, "
+        "unshare { (unshare_flags & 0x7e020080) != 0 }, setns }\n"
+        f"ALLOW {{ {allow} }}\n"
+    )
+
+
+NSJAIL_STRICT_SECCOMP_POLICY = _nsjail_strict_seccomp_policy()
 
 
 # ══════════════════════════════════════════════════════════════
@@ -993,7 +1022,16 @@ class NsjailBackend(_BaseBackend):
         if code == 0 and "ok" in stdout:
             return self._note(True, f"found in PATH + probe ok（{path}）")
 
-        first_err = stderr.splitlines()[0][:200] if stderr else ""
+        lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+        # nsjail 以 root 运行时先打两条 [W] logParams 警告（UID=0/root-level access），
+        # 真正的原因在后面的 [E]/[F] 行。只取首行会把编译错误/权限错误藏掉。
+        first_err = ""
+        for line in lines:
+            if line.startswith(("[E]", "[F]")):
+                first_err = line[:200]
+                break
+        if not first_err and lines:
+            first_err = lines[0][:200]
         if code == 0:
             detail = "stdout missing 'ok'"
         else:

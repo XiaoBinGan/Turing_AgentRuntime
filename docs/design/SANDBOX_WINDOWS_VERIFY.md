@@ -275,6 +275,9 @@ probe failed: exit 255: [E][...] preparePolicy():213 Could not compile policy:
 
 默认 `NSJAIL_SECCOMP_POLICY` 保持不变；新增 `NSJAIL_STRICT_SECCOMP_POLICY`，
 通过 `NsjailBackend(seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY)` 显式选择。
+策略的 syscall 名按运行架构由 `_nsjail_strict_seccomp_policy()` 选择：x86_64 是下面的
+41 个名称；aarch64 / glibc 2.39 的实测变体（`faccessat` / `readlinkat` / `newfstat` 等）
+见 [`SANDBOX_MAC_COLIMA_VERIFY.md`](SANDBOX_MAC_COLIMA_VERIFY.md)。
 策略用 `DEFAULT ERRNO(1)`，只放行 41 个实测 syscall，并对 namespace 创建做参数过滤：
 
 ```text
