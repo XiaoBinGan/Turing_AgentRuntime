@@ -7,7 +7,7 @@
 
 **当前状态：0 个 🔴，0 个 ⚠️。**
 
-最后更新：全部完成（2484 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
+最后更新：全部完成（2486 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
 
 **生产化加固（第二轮）**：并发安全 · SQLite 持久化 · 真实语义召回 · 隔离后端 SPI —— 见文末「生产化加固」。
 
@@ -195,14 +195,14 @@
 | 并发安全（gateway / resources / blackboard 加锁） | ✅ | 同上 | `test_concurrency.py` 17 例（含 4 条负向对照） |
 | 真实持久化（WAL + 事务 + 按租户查询） | ✅ | `core/sqlite_store.py` | `test_sqlite_store.py` 70 例 |
 | 真实语义召回（Embedding SPI + 降级记账） | ✅ | `adapters/embeddings.py` `plane/semantic.py` | `test_embeddings.py` 55 例；真实网关 hit@1 1/5→4/5 |
-| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 63 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 101 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp 真跑 |
+| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 65 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 103 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp/strict allowlist 真跑 |
 | 多模型 token 标定 | ✅ | `builder.TokenProfile.tool_overhead_fixed` | 4 模型实测：中文高估 1.44~1.57x、tools 开销 51~274 |
 
 ## 完工判据
 
 `./verify.sh` 全绿 **且** 本清单不再有 🔴 / ⚠️ **且** README 与两份架构文档同步。
 
-当前：**2484 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
+当前：**2486 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
 
 
 ---
@@ -1000,3 +1000,25 @@ main `ab58382` 的 Windows 原生全量原来是 22 failures / 85 errors / 6 ski
 验收：Windows 全量 2484 例通过（41 skipped），沙箱 101 例通过（26 skipped），
 `check_readme_facts` 9/9；WSL2 `verify.sh` 仍 2484 例 / 10 道门禁全绿。
 `docs/index.html` 与 tag `v0.9.0` 保持原样。
+
+---
+
+## 第三十一轮：可选严格 seccomp allowlist（+2 用例）
+
+默认 `NSJAIL_SECCOMP_POLICY`（DEFAULT ALLOW + 32 个高危 syscall 拒绝）保持不变；
+新增 `NSJAIL_STRICT_SECCOMP_POLICY`，通过 `NsjailBackend(seccomp_policy=...)`
+显式选择。严格 profile 使用 `DEFAULT ERRNO(1)`，只放行 41 个实测 syscall，覆盖
+echo/ls/cat/python3/grep/git 的简单非交互调用；`available()` 探针使用同一策略，
+策略失效/语法错误时返回 false 并保留 Kafel 错误。
+
+namespace 创建用 Kafel 参数过滤：`clone`/`unshare` 的 flags 命中
+`0x7e020080` 即 EPERM，`setns` 拒绝；`clone3` 统一返回 ENOSYS，迫使 glibc
+回退 `clone(2)`。WSL2 实测 `clone(CLONE_NEWUSER)` EPERM、`clone(0)` 成功、
+`clone3` ENOSYS、`pthread_create` 成功。限制：clone3 flags 在指针参数中，seccomp
+本身不能解引用；clone3 全拒会阻断依赖 clone3 独有特性的程序。严格 profile 对
+glibc/工具版本敏感，复杂命令需扩展策略。默认 `DEFAULT ALLOW` 策略另有 x32 ABI
+旁路（x32 clone/clone3/unshare 编号可能绕过原生拒绝规则），严格 allowlist 的
+默认拒绝不受影响；默认策略按行为不变要求未改。
+
+测试：沙箱 103 例（65+33+5，3 个 E2E 默认跳过）；全量 2486；WSL2 `verify.sh`
+10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。

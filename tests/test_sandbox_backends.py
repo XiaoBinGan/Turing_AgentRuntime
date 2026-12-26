@@ -32,6 +32,7 @@ from plane.sandbox_backends import (  # noqa: E402
     DEFAULT_DOCKER_IMAGE,
     DEFAULT_PREFER,
     NSJAIL_SECCOMP_POLICY,
+    NSJAIL_STRICT_SECCOMP_POLICY,
     SHELL_META,
     STRENGTH_RANK,
     BackendSelector,
@@ -736,6 +737,74 @@ class TestNsjailBackend(unittest.TestCase):
         self.assertFalse(bad.available())
         self.assertIn("probe failed", bad.reason)
         self.assertIn("Could not compile policy", bad.reason)
+
+    def test_13g_strict_seccomp_profile_is_opt_in(self) -> None:
+        """严格 allowlist 是显式选项；默认策略保持不变，探针/run 同用所选策略。"""
+        self.assertEqual(NsjailBackend(policy=SandboxPolicy()).seccomp_policy,
+                         NSJAIL_SECCOMP_POLICY)
+        self.assertNotEqual(NSJAIL_SECCOMP_POLICY, NSJAIL_STRICT_SECCOMP_POLICY)
+        self.assertNotIn("DEFAULT ALLOW", NSJAIL_STRICT_SECCOMP_POLICY)
+        self.assertIn("DEFAULT ERRNO(1)", NSJAIL_STRICT_SECCOMP_POLICY)
+        self.assertIn("clone3", NSJAIL_STRICT_SECCOMP_POLICY)
+
+        fake = _FakeExec(stdout="ok\n")
+        box = NsjailBackend(which=lambda _name: "/usr/local/bin/nsjail",
+                            policy=SandboxPolicy(), search_path="",
+                            seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY)
+        box._execute = fake                                  # noqa: SLF001
+        self.assertTrue(box.available())
+        probe = fake.calls[0]
+        self.assertEqual(probe[probe.index("--seccomp_string") + 1],
+                         NSJAIL_STRICT_SECCOMP_POLICY)
+
+        run_fake = _FakeExec(stdout="ok\n")
+        box._execute = run_fake                              # noqa: SLF001
+        box.run(["echo", "ok"])
+        host = run_fake.calls[0]
+        self.assertEqual(host[host.index("--seccomp_string") + 1],
+                         NSJAIL_STRICT_SECCOMP_POLICY)
+
+    @unittest.skipUnless(os.environ.get("TURING_NSJAIL_STRICT_SECCOMP_E2E") == "1",
+                         "设置 TURING_NSJAIL_STRICT_SECCOMP_E2E=1 才跑严格 allowlist")
+    def test_13h_real_nsjail_strict_seccomp_e2e(self) -> None:
+        """WSL2 真跑：strict allowlist 覆盖六条命令，dangerous syscalls 仍被拦。"""
+        allowed = ("echo", "ls", "cat", "python3", "grep", "git")
+        box = NsjailBackend(
+            policy=SandboxPolicy(allowed_commands=allowed, timeout_ms=10000,
+                                 max_output_bytes=4096),
+            seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY)
+        if not box.available():
+            self.skipTest(f"strict nsjail 不可用：{box.reason}")
+
+        for argv, want_out in (
+            (["echo", "ok"], "ok\n"),
+            (["python3", "-c", "print(1)"], "1\n"),
+        ):
+            with self.subTest(argv=argv):
+                got = box.run(argv)
+                self.assertEqual(got["exit_code"], 0, got)
+                self.assertEqual(got["stdout"], want_out)
+
+        for argv in (
+            ["ls", "-1", "/usr/bin"],
+            ["cat", "/usr/lib/os-release"],
+            ["grep", "--version"],
+            ["git", "--version"],
+        ):
+            with self.subTest(argv=argv):
+                got = box.run(argv)
+                self.assertEqual(got["exit_code"], 0, got)
+
+        code = ("exec('import ctypes\\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\\n"
+                "print(libc.prctl(21, 0, 0, 0, 0), libc.prctl(39, 0, 0, 0, 0))\\n"
+                "ctypes.set_errno(0)\\n"
+                "print(libc.ptrace(0, 0, 0, 0), ctypes.get_errno())\\n"
+                "ctypes.set_errno(0)\\n"
+                "print(libc.unshare(0x10000000), ctypes.get_errno())')")
+        got = box.run(["python3", "-c", code])
+        self.assertEqual(got["exit_code"], 0, got)
+        self.assertEqual(got["stdout"].strip(), "2 1\n-1 1\n-1 1")
 
 
 # ══════════════════════════════════════════════════════════════
