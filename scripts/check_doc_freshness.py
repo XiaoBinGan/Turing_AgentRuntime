@@ -33,6 +33,7 @@ ALLOWED: dict[str, str] = {
     "0.0.1": "PyPI 上同名的无关 AutoGen 占位包，README/QUICKSTART 明确警告不要装",
     "0.0.0": "占位/示例",
     "0.2.0": "旧版本，出现在 DEVLOG 的复盘里",
+    "0.9.0": "上一版本：0.9.0 行为变化、历史 soak/沙箱记录与旧 tag 引用",
 }
 
 _HOME_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9_.-]+)")

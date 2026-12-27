@@ -10,6 +10,66 @@ under **Breaking**, with a migration note.
 
 ---
 
+## [0.10.0] - 2026-12-27
+
+### Breaking / behaviour changes
+
+- **Sandbox hardening defaults**:
+  - `DockerBackend` now defaults to hardened containers (`--cap-drop=ALL`,
+    `--security-opt no-new-privileges`, `--read-only`, `--pids-limit=256`,
+    `--user 1000:1000`, writable tmpfs `/tmp`, cwd bind `/work` read-write by
+    default). `hardened=False` / `run_as_user=None` are explicit escape hatches.
+    Also adds timeout cleanup via `--cidfile` + unique container name
+    (`docker kill` + `docker rm -f`) and label-based `prune_orphans()` for
+    exited/dead/created `turing.sandbox=1` containers.
+  - `NsjailBackend` enables the default seccomp denylist (`NSJAIL_SECCOMP_POLICY`)
+    on probe and run; the strict allowlist is explicit
+    `NsjailBackend(seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY)`. cwd is
+    explicitly bound into the mount namespace (`-R` read-only by default,
+    `-B` when `cwd_read_only=False`).
+- **Version / test counts**: package and runtime version `0.10.0`; full suite
+  **2496 tests** (sandbox **113** = `75 + 33 + 5`); README/docs counts synced.
+
+### Added
+
+- **Sandbox seccomp strength**: default `DEFAULT ALLOW` + denylist (32 native
+  high-risk syscalls), optional strict allowlist (`DEFAULT ERRNO(1)`), clone3
+  ENOSYS + clone/unshare namespace-flag filtering, and x86_64 x32 ABI syscall
+  closes (`x32 clone/unshare/ptrace/mount` no longer bypass the denylist).
+- **Nsjail real availability probe**: PATH lookup plus minimal real
+  `echo ok` probe with minimal root binds, seccomp policy, and readable probe
+  errors (skip root `[W]` lines and select `[E]/[F]`); `cwd` bind support.
+- **aarch64 portability**: `_nsjail_strict_seccomp_policy()` selects per-arch
+  syscall names (`faccessat`/`faccessat2`, `readlinkat`, `newfstat`,
+  `rt_sigprocmask`, `writev`; no x86-only `arch_prctl`), verified on Colima
+  Ubuntu 24.04 aarch64 (kernel 6.8.0-117, glibc 2.39).
+- **Docker sandbox operations**: timeout container cleanup, orphan container GC
+  with labels, hardened defaults, and documented daemon-down GC limitations.
+- **Windows-native test adaptation**: POSIX-only cases explicitly skip/adapt;
+  Windows native isolation assessment document (Job Object is resource/lifecycle
+  management, not a security boundary; AppContainer is a future POC, not a
+  claimed backend).
+- **Sandbox performance data**: sequential + 4/8-concurrency `echo ok` benchmarks
+  on WSL2 (subprocess, Docker, nsjail default/strict), with raw JSON.
+
+### Fixed
+
+- Nsjail strict allowlist no longer fails to compile on aarch64
+  (`access` / `arch_prctl` / `readlink` missing in Kafel aarch64 table).
+- glibc 2.39 aarch64 dynamic loading syscalls (`newfstat` / `writev`) included
+  in the strict profile; probe failure reason no longer hidden by nsjail root
+  warnings.
+- Docker timeout no longer leaves the container running after the host CLI is
+  killed; orphan containers can be pruned safely.
+
+### Tests / docs
+
+- `./verify.sh`: 2496 tests, 10 gates, 11/11 scenarios, 80/80 assertions.
+- Internal evidence docs: `docs/design/SANDBOX_WINDOWS_VERIFY.md`,
+  `SANDBOX_MAC_COLIMA_VERIFY.md`, `SANDBOX_WINDOWS_NATIVE_EVAL.md`,
+  `SANDBOX_PERF.md`; `docs/index.html` remains concise (test count 2496 only;
+  no internal failure/fix narrative).
+
 ## [0.9.0] - 2026-12-15
 
 ### Breaking / behaviour changes
@@ -1382,6 +1442,7 @@ Four issues applied here:
 - `scripts/check_readme_facts.py`: compares README claims with the code so
   documentation cannot rot silently.
 
+[0.10.0]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.10.0
 [0.9.0]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.9.0
 [0.8.0]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.8.0
 [0.7.1]: https://github.com/XiaoBinGan/Turing_AgentRuntime/releases/tag/v0.7.1
