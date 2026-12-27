@@ -33,9 +33,9 @@
 | 环境 | 沙箱三件套 | 全量 / verify.sh |
 |---|---|---|
 | WSL2 Ubuntu（改动前） | `Ran 87 tests ... OK` | `verify.sh`：`Ran 2470 tests`，10 道门禁全绿 |
-| WSL2 Ubuntu（P3 后） | `Ran 109 tests ... OK (skipped=5)` | `verify.sh`：`Ran 2492 tests`，10 道门禁全绿 |
+| WSL2 Ubuntu（P1 硬化/cwd 后） | `Ran 113 tests ... OK (skipped=7)` | `verify.sh`：`Ran 2496 tests`，10 道门禁全绿 |
 | Windows 原生（改动前） | `Ran 87 tests`：18 failures / 12 errors / 1 skipped | 未作为 Linux 基线 |
-| Windows 原生（P0 + P1 + P2-B + P3 后） | `Ran 109 tests`：0 failures / 0 errors / 29 skipped | `Ran 2492 tests`：0 failures / 0 errors / 44 skipped；`check_readme_facts` 9/9 通过 |
+| Windows 原生（P1 硬化/cwd 后） | `Ran 113 tests`：0 failures / 0 errors / 31 skipped | `Ran 2496 tests`：0 failures / 0 errors / 46 skipped；`check_readme_facts` 9/9 通过 |
 
 Windows 原生原有失败来自测试本身使用 POSIX 语义（外部 `echo`、`/bin/echo`、`sleep`、
 `/tmp`、POSIX 进程组、SIGKILL 等）。P0 适配后 Windows 原生全量为
@@ -368,6 +368,39 @@ WSL2 内核 `/proc/config.gz`：`CONFIG_X86_X32_ABI=y`。x32 syscall 与 x86_64
   getpid/unshare/ptrace/clone/clone3）；默认策略仍允许原生 clone（行为不变），
   只对 x32 clone 做 namespace flags 过滤；x32 ABI 是遗留 ABI，长期建议关闭内核
   x32 支持或使用 strict allowlist。
+
+## P1 安全硬化：Docker flags + nsjail cwd
+
+### Docker 默认硬化
+
+`DockerBackend(hardened=True)` 默认追加：
+`--cap-drop=ALL`、`--security-opt no-new-privileges`、`--read-only`、
+`--pids-limit=256`、`--user 1000:1000`、`--tmpfs /tmp:rw,noexec,nosuid,size=64m`。
+`/work` 的 cwd bind 默认读写（唯一显式可写宿主路径）；
+`cwd_read_only=True` 改为 `:ro`；`hardened=False` / `run_as_user=None` 是旧的
+root/可写根/全 cap 行为，只用于排障或兼容。
+
+WSL2 与 Windows Docker Desktop 真实 E2E（`TURING_DOCKER_HARDENING_E2E=1`）：
+`uid=1000`、`CapEff=0000000000000000`、`NoNewPrivs=1`、`pids.max=256`；
+写根文件系统返回 `30:Read-only file system`；`/tmp` 与 `/work` 可写；
+`echo`、`python3 -c "print(1)"`、`ls`、`cat`、`grep` 基本调用 exit 0。
+默认 `python:3.11-alpine` 镜像没有 `git`，BusyBox grep 不支持 `--version`，这两项
+按镜像实际能力记录限制，未伪造通过。
+
+### nsjail cwd 与资源限制
+
+- `build_argv` 现在对 cwd 显式 bind（默认 `-R` 只读；`cwd_read_only=False` 用
+  `-B` 可写），再传 `--cwd`。WSL2 实测：只读 cwd 下 `cat` 成功、Python 写文件
+  返回 `Read-only file system`；可写 cwd 下 Python 写文件成功
+  （`TURING_NSJAIL_CWD_E2E=1`）。
+- cgroup v2 评估：非 root 执行
+  `nsjail --use_cgroupv2 --cgroup_mem_max 67108864 ...` 报
+  `mkdir('/sys/fs/cgroup/NSJAIL...'): Permission denied`；root 下同一命令
+  exit 0（`echo ok`）。默认后端保持非 root，因此保留 `--rlimit_as`（每进程
+  地址空间软限制）；需要硬 cgroup 时由带 root/cgroup 委派的启动器显式启用。
+
+测试：沙箱 113 例（75+33+5，7 个 E2E 默认跳过）；全量 2496；WSL2 `verify.sh`
+10 道门禁全绿。
 
 ## 本次代码修复
 

@@ -89,7 +89,7 @@ AGENT_RUNTIME_AUTH=off .venv/bin/python serve.py     # 显式裸奔，仅限本�
 
 | 项 | 要求 | 说明 |
 |---|---|---|
-| Python | **3.14**（实测 3.14.3） | 本仓只在 3.14 上跑过 2492 用例。3.10~3.13 大概率可用（没有 3.14 独有语法），但**没有实测证据**，别把"应该能跑"当"能跑" |
+| Python | **3.14**（实测 3.14.3） | 本仓只在 3.14 上跑过 2496 用例。3.10~3.13 大概率可用（没有 3.14 独有语法），但**没有实测证据**，别把"应该能跑"当"能跑" |
 | 操作系统 | macOS / Linux | `plane/sandbox_tool.py` 在 macOS 上内核拒绝 `RLIMIT_AS`，内存上限实际不生效（`enforceable_rlimits()` 可探测） |
 | 端口 | 默认 8000 | 只监听 `127.0.0.1`；容器/跨机访问必须设 `AGENT_RUNTIME_HOST=0.0.0.0` |
 
@@ -1460,6 +1460,8 @@ print('rows', c.execute('SELECT count(*) FROM contexts').fetchone()[0])"
 | `resources` 的 cache stampede 未修 | 并发首次读同一 uri 会重复调 reader | 加 singleflight 属改语义，先不动 |
 | Docker 超时清理依赖 daemon 可达 | 正常路径已用 `--cidfile` + 唯一 `--name` + `docker kill` / `docker rm -f`；daemon 本身故障时清理命令会失败，容器仍可能残留 | 失败记录在 `last_cleanup`；先恢复 daemon，再用 `DockerBackend.prune_orphans(dry_run=True)` 预演后调用 `prune_orphans()` 清理带 `turing.sandbox=1` 标签的已退出/超龄容器（不碰运行中）。超时不再只杀宿主 CLI（Windows Docker Desktop 实测无孤儿） |
 | nsjail 默认 seccomp 是「最小拒绝」策略 | 默认放行其余 syscall，只显式阻断 32 个原生高危 syscall；x86_64 另补 32 个 x32 对应编号、x32 clone namespace flags 过滤与 x32 clone3 ENOSYS（aarch64 不加 x32）。内置可选 `NSJAIL_STRICT_SECCOMP_POLICY` 是 allowlist，但只覆盖 echo/ls/cat/python3/grep/git 的简单非交互调用，复杂命令/环境变体需扩展 | 默认原生行为保持不变；严格模式显式传 `NsjailBackend(seccomp_policy=NSJAIL_STRICT_SECCOMP_POLICY)`，并用真实 nsjail 六命令矩阵验证；策略被 Kafel 拒绝时 `available()` 会 false |
+| Docker 默认硬化依赖容器运行环境 | 默认 `--read-only`、非 root 1000、cap-drop ALL、no-new-privileges、pids 256、/tmp tmpfs；`/work` 默认读写，`cwd_read_only=True` 只读。镜像缺少 git、BusyBox grep 不支持 `--version` 时对应命令按镜像实际能力 | 需要旧行为时显式 `DockerBackend(hardened=False)` 或 `run_as_user=None`；默认镜像可用命令为 echo/python3/ls/cat/grep 基本调用 |
+| nsjail cgroup 内存上限需要 root/委派 | 非 root WSL2 创建 cgroup 返回 Permission denied；`rlimit_as` 是每进程地址空间软限制。cwd 已显式 bind（默认只读，`cwd_read_only=False` 可写） | 需要硬 cgroup 时由 root/带 cgroup 委派的启动器启用 `--use_cgroupv2 --cgroup_mem_max`；默认后端保持非 root 的 rlimit_as |
 | tools 固定开销 240 tok 的标定样本有限 | 换模型/网关偏差可能到 5 倍 | 换模型必须重新标定 |
 | `runtime` 族不在 RBAC 家族表里 | 入口准入（`runtime:run`）与能力授权分层 | 明确知道即可 |
 | 评估「挂起 4 小时」用假时钟 | 没有真等 4 小时 | 时间相关逻辑靠假时钟覆盖 |
@@ -1501,5 +1503,5 @@ dict，不抛异常、不覆盖 `SandboxTimeout`。该 GC 不强绑到每次 `ru
 | [`STATUS.md`](STATUS.md) | 全景图、七道门禁现状、模块与用例分布 |
 | [`TOOLS.md`](TOOLS.md) | 工具注册（YAML / MCP）与 `side_effect`/`risk_tier` 选择 |
 | [`../ARCH-CHECKLIST.md`](../ARCH-CHECKLIST.md) | 架构文档逐项落地清单（每项标了模块与测试文件） |
-| [`../verify.sh`](../verify.sh) | 10 道门禁（语法 · 2492 用例 · 契约 · 文档事实 · 配置默认 · 开放项 · 环境变量文档 · 文档新鲜度 · 11 场景 · HTTP），另有可选的集群与 langfuse 两块 |
+| [`../verify.sh`](../verify.sh) | 10 道门禁（语法 · 2496 用例 · 契约 · 文档事实 · 配置默认 · 开放项 · 环境变量文档 · 文档新鲜度 · 11 场景 · HTTP），另有可选的集群与 langfuse 两块 |
 | [`../scripts/smoke.sh`](../scripts/smoke.sh) | 部署后一键冒烟（9 项检查） |
