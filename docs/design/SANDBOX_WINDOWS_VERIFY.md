@@ -387,6 +387,10 @@ WSL2 与 Windows Docker Desktop 真实 E2E（`TURING_DOCKER_HARDENING_E2E=1`）�
 默认 `python:3.11-alpine` 镜像没有 `git`，BusyBox grep 不支持 `--version`，这两项
 按镜像实际能力记录限制，未伪造通过。
 
+macOS Docker Desktop 路径共享：cwd 必须位于 Docker Desktop 的文件共享路径
+（具体路径由 Docker 设置决定）；默认 `/var/folders/...` 与 `/private/tmp` 不共享，
+容器内 `/work` 会为空。macOS 复跑 E2E 时将 `TMPDIR` 指向该共享目录即可通过。
+
 ### nsjail cwd 与资源限制
 
 - `build_argv` 现在对 cwd 显式 bind（默认 `-R` 只读；`cwd_read_only=False` 用

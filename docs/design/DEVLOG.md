@@ -1082,3 +1082,19 @@ Read-only file system；可写 cwd 下 Python 写文件成功。cgroup v2 内存
 
 测试：沙箱 113 例（75+33+5，7 个 E2E 默认跳过）；全量 2496；WSL2 `verify.sh`
 10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。
+
+---
+
+## 第三十五轮：并发基准 + Windows 原生隔离评估（无新增测试）
+
+WSL2 `echo ok` 4/8 并发（每配置 200 次、warm-up 2、3 轮，取中位数/范围）：
+subprocess 381.6/385.3 ops/s，Docker 10.5/18.0 ops/s，nsjail 默认 372.8/577.1，
+strict 491.5/607.8；每轮全部成功。数据见 `SANDBOX_PERF.md` 与
+`sandbox_perf_concurrency_2026-12-27.json`。
+
+Windows 原生 kernel 级评估：Job Object 只做资源/生命周期管理，不是安全边界；
+AppContainer 是可行方向但需独立 POC（SID/capability/ACL/进程启动/网络策略），
+本轮不实现；维持 Windows process/container + WSL2 nsjail 路线。详见
+`SANDBOX_WINDOWS_NATIVE_EVAL.md`。另记录 macOS Docker Desktop 需共享 cwd 路径。
+
+测试数仍为沙箱 113、全量 2496；`docs/index.html` 与 tag `v0.9.0` 保持原样。

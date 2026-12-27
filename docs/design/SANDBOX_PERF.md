@@ -1,9 +1,13 @@
 # 沙箱后端性能实测（2026-12-27）
 
-范围：P2-A。工作负载固定为 `backend.run(["echo", "ok"])`，一次运行一个命令。
-每个 case 先 warm-up 2 次（不计入），再顺序执行 **50** 次；记录调用方的
-`time.perf_counter()` 墙钟耗时。p50/p95 使用 nearest-rank，原始样本全部在
+范围：P2-A 顺序 + P2 并发。工作负载固定为 `backend.run(["echo", "ok"])`，一次运行一个命令。
+顺序部分每个 case 先 warm-up 2 次（不计入），再顺序执行 **50** 次；记录调用方的
+`time.perf_counter()` 墙钟耗时。p50/p95 使用 nearest-rank，原始样本在
 [`sandbox_perf_2026-12-27.json`](sandbox_perf_2026-12-27.json)。
+
+并发部分在 WSL2 下用 `ThreadPoolExecutor` 跑 4/8 并发，每个配置 **200** 次、
+warm-up 2 次，重复 3 轮；Docker 使用 PR #9 的默认硬化配置。原始三份样本在
+[`sandbox_perf_concurrency_2026-12-27.json`](sandbox_perf_concurrency_2026-12-27.json)。
 
 ## 环境
 
@@ -29,6 +33,27 @@
 
 全部 case 50/50 成功，exit 0、stdout 含 `ok`、失败数 0。
 
+## 并发 4/8（WSL2，200 次/轮 × 3 轮）
+
+工作负载仍为 `echo ok`；下表为三轮中位数，括号内是三轮最小–最大吞吐。
+每轮 200/200 成功、无失败。
+
+| 后端 | 并发 | 吞吐中位数（ops/s） | 范围（ops/s） | 延迟 p50 / p95（ms，中位数） |
+|---|---:|---:|---:|---:|
+| WSL2 subprocess | 4 | 381.63 | 237.23–436.24 | 9.92 / 16.30 |
+| WSL2 subprocess | 8 | 385.26 | 334.36–428.12 | 19.81 / 32.13 |
+| WSL2 Docker | 4 | 10.46 | 8.35–14.38 | 367.36 / 476.46 |
+| WSL2 Docker | 8 | 17.95 | 15.68–21.19 | 433.99 / 547.44 |
+| WSL2 nsjail 默认 | 4 | 372.75 | 214.33–550.17 | 8.57 / 22.01 |
+| WSL2 nsjail 默认 | 8 | 577.11 | 435.07–656.60 | 13.24 / 17.99 |
+| WSL2 nsjail strict | 4 | 491.52 | 324.61–580.96 | 6.79 / 14.93 |
+| WSL2 nsjail strict | 8 | 607.84 | 392.70–666.26 | 12.29 / 19.21 |
+
+并发场景下 Docker 启动仍是主要成本；subprocess/nsjail 吞吐随轮次上升
+（warm cache / Docker Desktop 调度），因此同时给出三轮范围。Docker 4→8
+并发吞吐约 1.7×；nsjail 两组 4→8 并发吞吐也明显上升，但 nsjail 默认与 strict
+的差异被本轮抖动淹没，不能据此得出 strict 更快/更慢的结论。
+
 ## 观察
 
 - 容器启动是主要成本：Docker Desktop 比 nsjail 慢约 40–60 倍；Windows 侧
@@ -41,7 +66,7 @@
 
 ## 限制
 
-- 单机、warm image、顺序执行；本轮没有测并发 4/8 吞吐（架构师的 optional 项）。
+- 单机、warm image；顺序与 4/8 并发均已测，但并发数据只有 3 轮、每配置 200 次，且受 WSL2/Docker Desktop 调度抖动影响，绝对吞吐不应当作 SLA。
 - 只测 `echo ok`；Python/git 等更重的子进程、不同镜像、不同内核/glibc 可能
   改变绝对数值。
 - Docker Desktop 的性能受宿主负载和缓存影响；这些数字是本次环境样本，不是
