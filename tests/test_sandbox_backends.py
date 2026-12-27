@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -31,6 +32,9 @@ from contracts import SandboxPolicy  # noqa: E402
 from plane.sandbox_backends import (  # noqa: E402
     DEFAULT_DOCKER_IMAGE,
     DEFAULT_PREFER,
+    DOCKER_HARDENED_PIDS_LIMIT,
+    DOCKER_HARDENED_TMPFS_SIZE,
+    DOCKER_HARDENED_USER,
     DOCKER_ORPHAN_MAX_AGE_S,
     DOCKER_SANDBOX_CREATED_LABEL,
     DOCKER_SANDBOX_LABEL,
@@ -635,6 +639,102 @@ class TestDockerBackend(unittest.TestCase):
                 ["docker", "rm", "-f", exited_name, running_name],
                 capture_output=True, text=True, timeout=30)
 
+    def test_11n_docker_hardening_flags_and_switches(self) -> None:
+        """默认启用 cap-drop/no-new-privs/ro root/pids/user/tmpfs；可显式放宽。"""
+        fake = _FakeExec()
+        box = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy())
+        box._execute = fake                                  # noqa: SLF001
+        box.run(["echo", "hi"])
+        host = fake.calls[0]
+        self.assertIn("--cap-drop=ALL", host)
+        self.assertEqual(host[host.index("--security-opt") + 1],
+                         "no-new-privileges")
+        self.assertIn("--read-only", host)
+        self.assertIn(f"--pids-limit={DOCKER_HARDENED_PIDS_LIMIT}", host)
+        self.assertEqual(host[host.index("--user") + 1], DOCKER_HARDENED_USER)
+        self.assertIn(f"/tmp:rw,noexec,nosuid,size={DOCKER_HARDENED_TMPFS_SIZE}",
+                      host)
+        self.assertIn(f"{os.path.abspath(os.getcwd())}:/work", host)
+
+        ro = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy(),
+                           cwd_read_only=True).build_argv(["echo", "hi"])
+        self.assertIn(f"{os.path.abspath(os.getcwd())}:/work:ro", ro)
+
+        legacy = DockerBackend(probe=lambda _n: True, policy=SandboxPolicy(),
+                               hardened=False).build_argv(["echo", "hi"])
+        for flag in ("--cap-drop=ALL", "--read-only", "--user", "--tmpfs"):
+            self.assertNotIn(flag, legacy)
+        self.assertFalse(any(x.startswith("--pids-limit=") for x in legacy))
+        self.assertIn(f"{os.path.abspath(os.getcwd())}:/work", legacy)
+
+    @unittest.skipUnless(os.environ.get("TURING_DOCKER_HARDENING_E2E") == "1",
+                         "设置 TURING_DOCKER_HARDENING_E2E=1 才跑真实硬化容器")
+    def test_11o_real_docker_hardening_e2e(self) -> None:
+        """真实 Docker：uid/cap/NNP/pids/只读根/写边界/普通命令都按预期。"""
+        allowed = ("echo", "python3", "ls", "cat", "grep")
+        box = DockerBackend(policy=SandboxPolicy(
+            allowed_commands=allowed, timeout_ms=10000, max_output_bytes=8192))
+        if not box.available():
+            self.skipTest(f"Docker 不可用：{box.reason}")
+        work = tempfile.mkdtemp(prefix="turing-harden-e2e-")
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        Path(work, "probe.txt").write_text("hello-from-host\n", encoding="utf-8")
+        Path(work, "probe.py").write_text(textwrap.dedent('''
+            import json, os, shutil
+
+            def can_write(path):
+                try:
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write("x")
+                    return True
+                except OSError as exc:
+                    return f"{exc.errno}:{exc.strerror}"
+
+            status = {}
+            with open("/proc/self/status", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith(("CapEff:", "NoNewPrivs:")):
+                        key, value = line.split(":", 1)
+                        status[key] = value.strip()
+            print(json.dumps({
+                "uid": os.getuid(),
+                "cap_eff": status.get("CapEff"),
+                "no_new_privs": status.get("NoNewPrivs"),
+                "pids_max": open("/sys/fs/cgroup/pids.max").read().strip(),
+                "root_write": can_write("/readonly-probe"),
+                "tmp_write": can_write("/tmp/tmp-probe"),
+                "work_write": can_write("/work/work-probe"),
+                "grep": shutil.which("grep"),
+                "git": shutil.which("git"),
+            }))
+        '''), encoding="utf-8")
+
+        got = box.run(["python3", "probe.py"], cwd=work)
+        self.assertEqual(got["exit_code"], 0, got)
+        data = json.loads(got["stdout"])
+        self.assertEqual(data["uid"], 1000)
+        self.assertEqual(data["cap_eff"], "0000000000000000")
+        self.assertEqual(data["no_new_privs"], "1")
+        self.assertEqual(data["pids_max"], str(DOCKER_HARDENED_PIDS_LIMIT))
+        self.assertNotEqual(data["root_write"], True)
+        self.assertIn("Read-only", str(data["root_write"]))
+        self.assertTrue(data["tmp_write"])
+        self.assertTrue(data["work_write"])
+        self.assertTrue(data["grep"])
+
+        for argv, want in (
+            (["echo", "ok"], "ok\n"),
+            (["python3", "-c", "print(1)"], "1\n"),
+            (["cat", "probe.txt"], "hello-from-host\n"),
+            (["grep", "hello", "probe.txt"], "hello-from-host\n"),
+        ):
+            with self.subTest(argv=argv):
+                got = box.run(argv, cwd=work)
+                self.assertEqual(got["exit_code"], 0, got)
+                self.assertEqual(got["stdout"], want)
+        got = box.run(["ls", "-1", "/usr/bin"], cwd=work)
+        self.assertEqual(got["exit_code"], 0, got)
+
 
 # ══════════════════════════════════════════════════════════════
 # 12-13：NsjailBackend
@@ -972,6 +1072,54 @@ class TestNsjailBackend(unittest.TestCase):
         self.assertEqual(parts[3], "0")
         self.assertEqual(lines[1].strip(), "unshare -1 1")
         self.assertEqual(lines[2].strip(), "ptrace -1 1")
+
+    def test_13k_nsjail_cwd_bind_is_readonly_by_default(self) -> None:
+        """cwd 必须显式 bind；默认 -R 只读，cwd_read_only=False 用 -B。"""
+        work = tempfile.mkdtemp(prefix="turing-cwd-mock-")
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        target = os.path.abspath(work)
+
+        ro = NsjailBackend(policy=SandboxPolicy()).build_argv(
+            ["cat", "x"], cwd=work)
+        binds = [(ro[i], ro[i + 1]) for i in range(len(ro) - 1)
+                 if ro[i] in ("-R", "-B")]
+        self.assertIn(("-R", target), binds)
+        self.assertEqual(ro[ro.index("--cwd") + 1], target)
+
+        rw = NsjailBackend(policy=SandboxPolicy(), cwd_read_only=False
+                           ).build_argv(["cat", "x"], cwd=work)
+        binds2 = [(rw[i], rw[i + 1]) for i in range(len(rw) - 1)
+                  if rw[i] in ("-R", "-B")]
+        self.assertIn(("-B", target), binds2)
+
+    @unittest.skipUnless(os.environ.get("TURING_NSJAIL_CWD_E2E") == "1",
+                         "设置 TURING_NSJAIL_CWD_E2E=1 才跑真实 nsjail cwd")
+    def test_13l_real_nsjail_cwd_e2e(self) -> None:
+        """WSL2 真跑：只读 cwd 可读不可写；cwd_read_only=False 可写。"""
+        work = tempfile.mkdtemp(prefix="turing-nsjail-cwd-")
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        Path(work, "probe.txt").write_text("cwd-read-ok\n", encoding="utf-8")
+        policy = SandboxPolicy(allowed_commands=("cat", "python3"),
+                               timeout_ms=10000)
+        ro = NsjailBackend(policy=policy)
+        if not ro.available():
+            self.skipTest(f"nsjail 不可用：{ro.reason}")
+
+        got = ro.run(["cat", "probe.txt"], cwd=work)
+        self.assertEqual(got["exit_code"], 0, got)
+        self.assertEqual(got["stdout"], "cwd-read-ok\n")
+
+        code = "open('cwd-out.txt','w').write('x')"
+        got = ro.run(["python3", "-c", code], cwd=work)
+        self.assertNotEqual(got["exit_code"], 0, got)
+        self.assertIn("Read-only", got["stderr"])
+
+        rw = NsjailBackend(policy=policy, cwd_read_only=False)
+        if not rw.available():
+            self.skipTest(f"nsjail 不可用：{rw.reason}")
+        got = rw.run(["python3", "-c", code], cwd=work)
+        self.assertEqual(got["exit_code"], 0, got)
+        self.assertEqual(Path(work, "cwd-out.txt").read_text(encoding="utf-8"), "x")
 
 
 # ══════════════════════════════════════════════════════════════

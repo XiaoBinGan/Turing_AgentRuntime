@@ -158,6 +158,12 @@ DOCKER_SANDBOX_CREATED_LABEL = "turing.sandbox.created_at"
 DOCKER_ORPHAN_MAX_AGE_S = 3600
 DOCKER_GC_TIMEOUT_MS = 5000
 
+#: Docker 默认硬化：非 root、丢全部 capability、no-new-privileges、只读根、
+#: pids 上限与可写 tmpfs。`hardened=False` 是保留旧行为/排障的显式开关。
+DOCKER_HARDENED_USER = "1000:1000"
+DOCKER_HARDENED_PIDS_LIMIT = 256
+DOCKER_HARDENED_TMPFS_SIZE = "64m"
+
 #: nsjail.available() 的最小真实探针：3s 授权/命名空间探测
 NSJAIL_PROBE_TIMEOUT_MS = 3000
 NSJAIL_PROBE_TIME_LIMIT_S = 3
@@ -671,6 +677,11 @@ class DockerBackend(_BaseBackend):
     `turing.sandbox.created_at` 标签；daemon 长时间不可达时，可先恢复 daemon，
     再调用 `prune_orphans(dry_run=True)` 预演，随后 `prune_orphans()` 清理
     带标签且已退出/已创建、超龄的容器。运行中的容器永远不会被 GC 触碰。
+
+    默认硬化（`hardened=True`）：`--cap-drop=ALL`、`--security-opt
+    no-new-privileges`、`--read-only`、`--pids-limit=256`、`--user 1000:1000`、
+    可写 tmpfs `/tmp`；`/work` 的 cwd bind 默认读写，`cwd_read_only=True` 可改只读。
+    `hardened=False` 或 `run_as_user=None` 是显式放宽开关（旧行为/排障）。
     """
 
     name = "docker"
@@ -681,15 +692,25 @@ class DockerBackend(_BaseBackend):
                  probe: Callable[[str], bool] | None = None,
                  which: Callable[[str], str | None] | None = None,
                  info_timeout_ms: int = DOCKER_INFO_TIMEOUT_MS,
-                 extra_flags: Sequence[str] = ()) -> None:
+                 extra_flags: Sequence[str] = (),
+                 hardened: bool = True,
+                 run_as_user: str | None = DOCKER_HARDENED_USER,
+                 pids_limit: int = DOCKER_HARDENED_PIDS_LIMIT,
+                 cwd_read_only: bool = False) -> None:
         super().__init__(policy=policy, probe=probe)
         self.image = str(image)
         self._which = which if which is not None else shutil.which
         self.info_timeout_ms = int(info_timeout_ms)
+        #: 默认硬化；hardened=False 回到旧的 root + 可写根 + 全 cap 行为（排障/兼容）。
+        self.hardened = bool(hardened)
+        self.run_as_user = run_as_user
+        self.pids_limit = int(pids_limit)
+        #: cwd 挂载默认读写；True 时用 `:ro`（只读读文件，不提供写边界）。
+        self.cwd_read_only = bool(cwd_read_only)
         #: 超时后等 --cidfile 落盘的时长（测试可置 0，生产保留短暂轮询）
         self.cidfile_wait_s = DOCKER_CIDFILE_WAIT_S
-        #: 额外 docker run 参数（硬化项由运维按环境决定，默认不加：
-        #: 默认 argv 与文档一字不差，便于审计比对）
+        #: 额外 docker run 参数（默认硬化 flags 已内置；这里供运维按环境追加
+        #: 额外限制或兼容项，位置在标准 flags 之后、镜像之前）
         self.extra_flags: tuple[str, ...] = tuple(extra_flags)
         self.last_host_argv: list[str] = []
         #: 最近一次超时清理的尝试记录（命令/退出码/错误），便于审计——清理是
@@ -785,11 +806,26 @@ class DockerBackend(_BaseBackend):
             cmd.extend([
                 "--label", f"{DOCKER_SANDBOX_CREATED_LABEL}={int(created_at)}",
             ])
+        if self.hardened:
+            cmd.extend([
+                "--cap-drop=ALL",
+                "--security-opt", "no-new-privileges",
+                "--read-only",
+            ])
+            if self.pids_limit > 0:
+                cmd.append(f"--pids-limit={self.pids_limit}")
+            cmd.extend([
+                "--tmpfs",
+                f"/tmp:rw,noexec,nosuid,size={DOCKER_HARDENED_TMPFS_SIZE}",
+            ])
+            if self.run_as_user:
+                cmd.extend(["--user", str(self.run_as_user)])
+        cwd_suffix = ":ro" if self.cwd_read_only else ""
         cmd.extend([
             f"--network={net}",
             f"--memory={int(self.policy.max_memory_mb)}m",
             "--cpus=1",
-            "-v", f"{workdir}:/work",
+            "-v", f"{workdir}:/work{cwd_suffix}",
             "-w", "/work",
         ])
         cmd.extend(self.extra_flags)
@@ -994,6 +1030,11 @@ class NsjailBackend(_BaseBackend):
     显式选择（覆盖范围见常量注释）；默认策略不受影响。传 `seccomp_policy=None`
     可关闭（用于对比/排障，不推荐）。
 
+    `cwd` 会显式 bind 进 mount namespace（默认 `-R` 只读，`cwd_read_only=False`
+    用 `-B` 可写）；否则只传 `--cwd` 时 cwd 在空 namespace 里并不存在。
+    `--rlimit_as` 是每进程地址空间软限制；cgroup v2 内存上限需要 root/cgroup 委派，
+    WSL2 非 root 实测 `mkdir('/sys/fs/cgroup/NSJAIL...')` EPERM，故默认不启用。
+
     `available()` 先查 PATH，再跑一次最小真实探针（`echo ok`），覆盖 userns/root
     权限不足导致「PATH 有、run 必失败」的情况；探针带同一 seccomp 策略，策略被
     Kafel 拒绝时 available() 直接为 false。探针结果缓存到 `_available`。
@@ -1008,10 +1049,13 @@ class NsjailBackend(_BaseBackend):
                  which: Callable[[str], str | None] | None = None,
                  binary: str = "nsjail",
                  search_path: str | None = BASE_ENV["PATH"],
-                 seccomp_policy: str | None = NSJAIL_SECCOMP_POLICY) -> None:
+                 seccomp_policy: str | None = NSJAIL_SECCOMP_POLICY,
+                 cwd_read_only: bool = True) -> None:
         super().__init__(policy=policy, probe=probe)
         self._which = which if which is not None else shutil.which
         self.binary = binary
+        #: cwd 会显式 bind 进 mount namespace；默认只读，False 时用 -B 可写。
+        self.cwd_read_only = bool(cwd_read_only)
         #: 查找 `binary` 的 PATH。默认用 `BASE_ENV` 的**固定** PATH，不随
         #: 调用方进程的 PATH 漂移（ssh 非登录 shell 里没有 /usr/local/bin，
         #: 会让"装了 nsjail"变成"not found in PATH"）。测试传 `""` 关掉这一层。
@@ -1134,7 +1178,11 @@ class NsjailBackend(_BaseBackend):
         if getattr(pol, "allow_network", False):
             cmd = [c for c in cmd if c != "--iface_no_lo"]
         if cwd:
-            cmd.extend(["--cwd", os.path.abspath(cwd)])
+            abs_cwd = os.path.abspath(cwd)
+            if os.path.exists(abs_cwd):
+                # 只传 --cwd 不会让 cwd 出现在空 mount namespace；必须显式 bind。
+                cmd.extend(["-R" if self.cwd_read_only else "-B", abs_cwd])
+            cmd.extend(["--cwd", abs_cwd])
         for key, value in sorted((env or {}).items()):
             cmd.extend(["--env", f"{key}={value}"])
         cmd.append("--")

@@ -7,7 +7,7 @@
 
 **当前状态：0 个 🔴，0 个 ⚠️。**
 
-最后更新：全部完成（2492 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
+最后更新：全部完成（2496 用例 / 11 场景 / 80 断言 / 真 Milvus 集群 + 真 Langfuse 已验证）
 
 **生产化加固（第二轮）**：并发安全 · SQLite 持久化 · 真实语义召回 · 隔离后端 SPI —— 见文末「生产化加固」。
 
@@ -195,14 +195,14 @@
 | 并发安全（gateway / resources / blackboard 加锁） | ✅ | 同上 | `test_concurrency.py` 17 例（含 4 条负向对照） |
 | 真实持久化（WAL + 事务 + 按租户查询） | ✅ | `core/sqlite_store.py` | `test_sqlite_store.py` 70 例 |
 | 真实语义召回（Embedding SPI + 降级记账） | ✅ | `adapters/embeddings.py` `plane/semantic.py` | `test_embeddings.py` 55 例；真实网关 hit@1 1/5→4/5 |
-| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 71 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 109 例）；Docker Desktop 真跑 + WSL2 nsjail seccomp/strict allowlist/x32 真跑 + Docker 孤儿 GC 真跑 |
+| 隔离后端 SPI（kernel/container/process + 强度自报） | ✅ | `plane/sandbox_backends.py` | `test_sandbox_backends.py` 75 例（+ `test_sandbox_tool.py` 33 例 + `test_sandbox_approval.py` 5 例 = 113 例）；Docker Desktop 硬化 + WSL2 nsjail seccomp/strict/x32/cwd 真跑 + Docker 孤儿 GC 真跑 |
 | 多模型 token 标定 | ✅ | `builder.TokenProfile.tool_overhead_fixed` | 4 模型实测：中文高估 1.44~1.57x、tools 开销 51~274 |
 
 ## 完工判据
 
 `./verify.sh` 全绿 **且** 本清单不再有 🔴 / ⚠️ **且** README 与两份架构文档同步。
 
-当前：**2492 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
+当前：**2496 用例 / 11 场景 / 80 断言，0 个 🔴，0 个 ⚠️。**
 
 
 ---
@@ -1057,4 +1057,28 @@ WSL2 实测：x32 getpid 返回当前 pid；x32 unshare/ptrace EPERM；x32
 默认策略 ENOSYS，关闭 seccomp 对照 ret=2；原生默认/严格 E2E 回归通过。
 
 测试：沙箱 109 例（71+33+5，5 个 E2E 默认跳过）；全量 2492；WSL2 `verify.sh`
+10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。
+
+---
+
+## 第三十四轮：Docker 硬化 + nsjail cwd 绑定（+4 用例）
+
+**Docker 默认硬化**（`DockerBackend(hardened=True)`）：`--cap-drop=ALL`、
+`--security-opt no-new-privileges`、`--read-only`、`--pids-limit=256`、
+`--user 1000:1000`、tmpfs `/tmp:rw,noexec,nosuid,size=64m`；`/work` bind 默认
+读写，`cwd_read_only=True` 可改只读。`hardened=False` / `run_as_user=None` 是
+显式放宽开关。WSL2+Windows 真实 Docker 实测：`CapEff=0`、`NoNewPrivs=1`、
+`pids.max=256`、`uid=1000`、根文件系统写失败（Read-only file system）、
+`/tmp` 与 `/work` 可写；`echo/python3/ls/cat/grep` 命令通过。默认
+`python:3.11-alpine` 镜像没有 git，BusyBox grep 不支持 `--version`，这两项在
+Docker 硬化 E2E 中按镜像实际能力验证并记录限制。
+
+**nsjail cwd 绑定**：`build_argv` 对 cwd 显式加 `-R`（默认只读）或 `-B`
+（`cwd_read_only=False` 可写）再传 `--cwd`。WSL2 实测只读 cwd 可 cat、写返回
+Read-only file system；可写 cwd 下 Python 写文件成功。cgroup v2 内存上限评估：
+非 root `mkdir('/sys/fs/cgroup/NSJAIL...')` 返回 Permission denied；root 下
+`--use_cgroupv2 --cgroup_mem_max 67108864` 可通过，但默认后端不依赖 root，故
+保留 `--rlimit_as`（每进程地址空间软限制），文档记录。
+
+测试：沙箱 113 例（75+33+5，7 个 E2E 默认跳过）；全量 2496；WSL2 `verify.sh`
 10 道门禁全绿。`docs/index.html` 与 tag `v0.9.0` 保持原样。
